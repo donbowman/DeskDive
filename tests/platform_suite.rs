@@ -604,6 +604,52 @@ mod wayland_tests {
         assert!(!caps.input_injection && !caps.physical_input_monitoring);
         eprintln!("Wayland {caps:?}, {} monitor(s)", o.monitors.len());
     }
+
+    #[tokio::test]
+    async fn live_wayland_overlay_smoke() {
+        use deskdive::session::{Outcome, Session, resolve};
+        if !deskdive::session::wayland_reachable() {
+            eprintln!("Skipping Wayland overlay smoke: no compositor answers on WAYLAND_DISPLAY.");
+            return;
+        }
+        if !matches!(
+            resolve(),
+            Outcome::Ready { control, .. } if control.backend == Session::Wayland
+        ) {
+            eprintln!("Skipping Wayland overlay smoke: choose --session wayland to enable it.");
+            return;
+        }
+        let overlay = match deskdive::overlay::NativeOverlay::new() {
+            Ok(overlay) => overlay,
+            Err(deskdive::overlay::OverlayError::Unavailable(reason)) => {
+                eprintln!("Skipping Wayland overlay smoke: {reason}");
+                return;
+            }
+            Err(error) => panic!("native Wayland overlay failed unexpectedly: {error}"),
+        };
+        let workspace = Rect {
+            x: 0,
+            y: 0,
+            width: 512,
+            height: 240,
+        };
+        let scene = Scene {
+            revision: 1,
+            bounds: workspace,
+            shapes: vec![],
+            pill: PillState::Running,
+        };
+        overlay.present(scene).await.unwrap();
+        overlay.hide_for_capture().await.unwrap();
+        overlay.restore_after_capture().await.unwrap();
+        let mut events = overlay.events();
+        assert!(
+            timeout(Duration::from_millis(20), events.next())
+                .await
+                .is_err(),
+            "an idle Wayland overlay must not emit HUD events"
+        );
+    }
 }
 
 #[cfg(target_os = "linux")]

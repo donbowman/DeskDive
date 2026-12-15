@@ -103,13 +103,36 @@ impl NativeOverlay {
     }
 
     pub fn with_top_offset(top_offset: u32) -> ResultOf<Self> {
+        #[cfg(all(target_os = "linux", feature = "wayland"))]
+        if crate::overlay::uses_native_wayland(&crate::session::resolve()) {
+            return Self::wayland_with_top_offset(top_offset);
+        }
         #[cfg(target_os = "linux")]
-        let create = x11::Windows::new;
+        return Self::x11_with_top_offset(top_offset);
         #[cfg(target_os = "windows")]
-        let create = win32::Windows::new;
+        return Self::start(win32::Windows::new, top_offset);
         #[cfg(target_os = "macos")]
-        let create = macos::Panels::new;
-        Self::start(create, top_offset)
+        return Self::start(macos::Panels::new, top_offset);
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(super) fn x11() -> ResultOf<Self> {
+        Self::x11_with_top_offset(DEFAULT_TOP_OFFSET)
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(super) fn x11_with_top_offset(top_offset: u32) -> ResultOf<Self> {
+        Self::start(super::x11::Windows::new, top_offset)
+    }
+
+    #[cfg(all(target_os = "linux", feature = "wayland"))]
+    pub fn wayland() -> ResultOf<Self> {
+        Self::wayland_with_top_offset(DEFAULT_TOP_OFFSET)
+    }
+
+    #[cfg(all(target_os = "linux", feature = "wayland"))]
+    pub fn wayland_with_top_offset(top_offset: u32) -> ResultOf<Self> {
+        Self::start(super::wayland::Windows::new, top_offset)
     }
 
     fn start<S: Surfaces + 'static>(

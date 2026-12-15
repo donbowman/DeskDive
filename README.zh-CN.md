@@ -127,7 +127,7 @@ deskdive register                               # 在 KDE Plasma 上向 ~/.local
 deskdive register --overwrite                   # 更新已有桌面项，同时保留无关字段
 ```
 
-原生 Wayland 支持仍在开发中，目前受 `--features wayland` 编译特性开关控制（可通过 `cargo install --locked --features wayland --git https://github.com/lymvista/DeskDive` 安装）。启用后原生 Wayland 已经支持抓屏（在 Sway、Hyprland 等 wlroots 合成器上使用 `grim`，在 KDE Plasma 上通过 KWin 的 `org.kde.KWin.ScreenShot2` 接口抓屏；`spectacle` 可作为启动时或运行时的回退）。在 KDE Plasma 上请先运行一次 `deskdive register`（已有桌面项时使用 `deskdive register --overwrite`）以授权 ScreenShot2；`doctor` 只检查并报告桌面项是否就绪，不会修改桌面项。KDE 会按每个显示器的原生分辨率抓屏并报告真实缩放比例。原生 Wayland 暂不支持移动鼠标、按键以及桌面悬浮 HUD。由于此时无法通过物理键鼠接管或悬浮窗展示状态，不具备输入控制能力的会话会拒绝所有会改动桌面的动作（点击、输入，以及打开链接、启动应用与切换窗口焦点），仅允许截屏观察、画框标注、等待与急停。
+原生 Wayland 支持仍在开发中，目前受 `--features wayland` 编译特性开关控制（可通过 `cargo install --locked --features wayland --git https://github.com/lymvista/DeskDive` 安装）。启用后原生 Wayland 已经支持抓屏（在 Sway、Hyprland 等 wlroots 合成器上使用 `grim`，在 KDE Plasma 上通过 KWin 的 `org.kde.KWin.ScreenShot2` 接口抓屏；`spectacle` 可作为启动时或运行时的回退）。在 KDE Plasma 上请先运行一次 `deskdive register`（已有桌面项时使用 `deskdive register --overwrite`）以授权 ScreenShot2；`doctor` 只检查并报告桌面项是否就绪，不会修改桌面项。KDE 会按每个显示器的原生分辨率抓屏并报告真实缩放比例。若合成器提供 `wlr-layer-shell`（例如 KDE Plasma 与 wlroots 合成器），原生 Wayland 会显示桌面悬浮 HUD，并将按显示器原生分辨率抓取的画面映射到合成器的逻辑输出布局，支持混合缩放比例与负工作区原点。原生 Wayland 暂不支持移动鼠标与按键。由于此时无法通过物理键鼠接管或悬浮窗展示状态，不具备输入控制能力的会话会拒绝所有会改动桌面的动作（点击、输入，以及打开链接、启动应用与切换窗口焦点），仅允许截屏观察、画框标注、等待与急停。
 
 在原生控制与 HUD 补齐前，同时提供 XWayland 的 Wayland 桌面默认仍通过 XWayland 驱动（与此前行为一致），`deskdive doctor` 也会给出明确说明。如需强制试用原生 Wayland，请加上 `--session wayland`；若当前二进制未开启 Wayland 编译特性，系统会提示如何重新编译启用。
 
