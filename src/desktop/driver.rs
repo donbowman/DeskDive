@@ -28,6 +28,9 @@ pub(super) trait Driver: Clone + Send + Sync + 'static {
     fn type_text(&self, text: &str) -> impl Future<Output = Result<(), DesktopError>> + Send;
     fn input_events(&self) -> BoxStream<'static, Result<InputEvent, DesktopError>>;
     fn caps(&self) -> Capabilities;
+    fn capture_backend(&self) -> Option<&'static str> {
+        None
+    }
     fn record(&self, _primitive: Primitive) {}
 }
 
@@ -340,5 +343,9 @@ impl<D: Driver> DesktopBackend for D {
 
     fn capabilities(&self) -> Capabilities {
         self.caps()
+    }
+
+    fn capture_backend(&self) -> Option<&'static str> {
+        Driver::capture_backend(self)
     }
 }

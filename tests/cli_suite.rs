@@ -286,6 +286,11 @@ fn doctor_with(home: &std::path::Path, env: &[(&str, &str)], extra: &[&str]) -> 
         .env_remove("WAYLAND_DISPLAY")
         .env_remove("DESKDIVE_SESSION")
         .env_remove("XDG_SESSION_TYPE")
+        .env_remove("XDG_CURRENT_DESKTOP")
+        .env_remove("XDG_DATA_HOME")
+        .env_remove("DBUS_SESSION_BUS_ADDRESS")
+        .env_remove("DESKTOP_SESSION")
+        .env_remove("KDE_FULL_SESSION")
         .env_remove("GEMINI_API_KEY")
         .env_remove("DEEPSEEK_API_KEY");
     for (key, value) in env {
@@ -486,6 +491,34 @@ fn choosing_wayland_selects_the_native_path_even_beside_xwayland() {
     }
 }
 
+#[cfg(all(target_os = "linux", feature = "wayland"))]
+#[test]
+fn kde_wayland_doctor_asks_for_spectacle_instead_of_grim() {
+    let home = tempfile::tempdir().unwrap();
+    let wayland = fake_wayland();
+    let runtime = wayland.dir.path().to_str().unwrap().to_string();
+    let no_tools = tempfile::tempdir().unwrap();
+    let path = no_tools.path().to_str().unwrap().to_string();
+    let report = doctor_with(
+        home.path(),
+        &[
+            ("PATH", &path),
+            ("XDG_RUNTIME_DIR", &runtime),
+            ("WAYLAND_DISPLAY", "wayland-test"),
+            ("XDG_SESSION_TYPE", "wayland"),
+            ("XDG_CURRENT_DESKTOP", "KDE"),
+        ],
+        &["--session", "wayland"],
+    );
+    let capture = check(&report, "Wayland capture");
+    assert_eq!(capture["ok"], false);
+    let detail = capture["detail"].as_str().unwrap();
+    assert!(
+        detail.contains("spectacle") && !detail.contains("grim"),
+        "{detail}"
+    );
+}
+
 /// Runs `deskdive <args>` on a real pseudo-terminal, so stdin and stderr are
 /// terminals. None when `script` (util-linux) is not installed.
 #[cfg(target_os = "linux")]
@@ -623,9 +656,9 @@ fn mcp_still_starts_when_the_only_display_is_dead() {
     assert!(!frames[1]["result"]["tools"].as_array().unwrap().is_empty());
 }
 
-/// Without `grim` a live compositor cannot be captured. That is a reason to
-/// start without a desktop (as before there was a Wayland path), unless the user
-/// named Wayland, in which case they should hear it failed.
+/// Without its capture helper a live compositor cannot be captured. That is a
+/// reason to start without a desktop (as before there was a Wayland path),
+/// unless the user named Wayland, in which case they should hear it failed.
 #[cfg(target_os = "linux")]
 #[test]
 fn a_wayland_backend_that_cannot_start_only_stops_mcp_when_it_was_asked_for() {
@@ -643,7 +676,12 @@ fn a_wayland_backend_that_cannot_start_only_stops_mcp_when_it_was_asked_for() {
             .env("WAYLAND_DISPLAY", "wayland-test")
             .env("XDG_SESSION_TYPE", "wayland")
             .env_remove("DISPLAY")
-            .env_remove("DESKDIVE_SESSION");
+            .env_remove("DESKDIVE_SESSION")
+            .env_remove("XDG_CURRENT_DESKTOP")
+            .env_remove("XDG_DATA_HOME")
+            .env_remove("DBUS_SESSION_BUS_ADDRESS")
+            .env_remove("DESKTOP_SESSION")
+            .env_remove("KDE_FULL_SESSION");
         command
     };
     // Detected: carries on with conversation and tool discovery.
@@ -655,7 +693,7 @@ fn a_wayland_backend_that_cannot_start_only_stops_mcp_when_it_was_asked_for() {
     );
     assert!(!frames[1]["result"]["tools"].as_array().unwrap().is_empty());
     // Named: fails, and says why. A build without Wayland and one without
-    // `grim` have different reasons.
+    // its capture helper have different reasons.
     let (status, stderr, frames) = serve_mcp(command(&["--session", "wayland"]), LIST_TOOLS);
     assert_eq!(status.code(), Some(1), "{stderr}");
     assert!(frames.is_empty());

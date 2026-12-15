@@ -167,19 +167,23 @@ fn extensions(report: &mut Report) {
 #[cfg(target_os = "linux")]
 async fn wayland_display(report: &mut Report) -> Result<(), super::Error> {
     use deskdive::session::Session;
-    let fix = "install grim: pacman -S grim, apt install grim or dnf install grim";
-    let observed = match deskdive::desktop::desktop_for(Session::Wayland) {
-        Ok(desktop) => desktop.observe(CaptureRequest::default()).await,
-        Err(e) => Err(e),
+    let fix = "install a Wayland capture tool: grim (wlroots) or spectacle (KDE Plasma)";
+    let desktop = match deskdive::desktop::desktop_for(Session::Wayland) {
+        Ok(desktop) => desktop,
+        Err(e) => {
+            report.check("Wayland capture", false, e.to_string(), fix);
+            return Ok(());
+        }
     };
-    let obs = match observed {
+    let obs = match desktop.observe(CaptureRequest::default()).await {
         Ok(obs) => obs,
         Err(e) => {
             report.check("Wayland capture", false, e.to_string(), fix);
             return Ok(());
         }
     };
-    report.check("Wayland capture", true, "via grim", "");
+    let via = desktop.capture_backend().unwrap_or("Wayland capture");
+    report.check("Wayland capture", true, format!("via {via}"), "");
     for m in &obs.monitors {
         let b = m.bounds;
         report.check(

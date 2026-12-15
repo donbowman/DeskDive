@@ -307,7 +307,7 @@ fn linux_desktop(command: &Command) -> Result<Arc<dyn DesktopBackend>, Error> {
         tracing::info!("{session} session ({how})");
     }
     match desktop::platform_desktop() {
-        // The same courtesy once the backend was actually tried: no `grim`, a
+        // The same courtesy once the backend was actually tried: no capture helper, a
         // compositor that went away, or a build without Wayland.
         Err(e) if optional_display && !explicit && needs_wayland(&outcome) => {
             tracing::warn!("{e}. Desktop actions are unavailable.");

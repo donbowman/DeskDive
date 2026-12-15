@@ -558,8 +558,9 @@ printf '\001\200\377\177'"#,
     assert!(!Path::new(&format!("/proc/{pid}")).exists());
 }
 
-/// Runs only inside a live Wayland session that has `grim`. Everywhere else it
-/// skips itself, as the X11 smoke test does on Wayland-only machines.
+/// Runs only inside a live Wayland session that has its capture tool installed.
+/// Everywhere else it skips itself, as the X11 smoke test does on Wayland-only
+/// machines.
 #[cfg(all(target_os = "linux", feature = "wayland"))]
 mod wayland_tests {
     use super::*;
@@ -570,13 +571,22 @@ mod wayland_tests {
             eprintln!("Skipping Wayland smoke: no compositor answers on WAYLAND_DISPLAY.");
             return;
         }
-        if std::process::Command::new("grim")
-            .arg("-h")
-            .output()
-            .is_err()
-        {
-            eprintln!("Skipping Wayland smoke: `grim` is not installed.");
-            return;
+        let tool = deskdive::desktop::wayland::CaptureTool::detect();
+        let mut commands: Vec<&str> = tool.command().into_iter().collect();
+        if tool == deskdive::desktop::wayland::CaptureTool::KWin {
+            // The test binary is not named deskdive, so KWin ScreenShot2
+            // refuses it and the backend falls back to spectacle.
+            commands.push("spectacle");
+        }
+        for command in commands {
+            if std::process::Command::new(command)
+                .arg("-h")
+                .output()
+                .is_err()
+            {
+                eprintln!("Skipping Wayland smoke: `{command}` is not installed.");
+                return;
+            }
         }
         let d = desktop_for(deskdive::session::Session::Wayland).unwrap();
         let o = d

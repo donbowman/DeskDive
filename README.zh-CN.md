@@ -116,7 +116,7 @@ GitHub Releases `v0.1.1` 已发布以下五个目标架构的预编译归档包�
 
 在 Linux 上，DeskDive 会自动探测并验证显示服务是否真实响应，因此同时提供 XWayland 的 Wayland 桌面也会被准确识别为 Wayland。运行 `deskdive doctor` 可以查看探测结果与判定依据。
 
-遇到少数无法直接判定的场景（例如嵌套合成器）时，交互式命令行会询问一次；在“是否记住此次选择？”（`Remember this choice?`）提示下回答 `y` 即可免去后续重复确认。在无法提问的场景下（非交互终端，或标准输入承载 JSON-RPC 协议的 `deskdive mcp`），程序会沿用桌面会话自身声明的类型，并在日志中写明选用的后端与手动覆盖方式。输入无效的选项（例如拼写错误的 `DESKDIVE_SESSION`）即使在终端上也会直接报错，通过 `--session` 或 `DESKDIVE_SESSION` 显式指定了无法启动的会话同样如此。`deskdive mcp` 与 `deskdive run --headless` 无需图形桌面也能使用，因此当自动探测到的桌面不可用时（套接字失活、未启用 Wayland 编译特性或缺少 `grim`），仍会退化启动并禁用桌面动作，同时说明原因。
+遇到少数无法直接判定的场景（例如嵌套合成器）时，交互式命令行会询问一次；在“是否记住此次选择？”（`Remember this choice?`）提示下回答 `y` 即可免去后续重复确认。在无法提问的场景下（非交互终端，或标准输入承载 JSON-RPC 协议的 `deskdive mcp`），程序会沿用桌面会话自身声明的类型，并在日志中写明选用的后端与手动覆盖方式。输入无效的选项（例如拼写错误的 `DESKDIVE_SESSION`）即使在终端上也会直接报错，通过 `--session` 或 `DESKDIVE_SESSION` 显式指定了无法启动的会话同样如此。`deskdive mcp` 与 `deskdive run --headless` 无需图形桌面也能使用，因此当自动探测到的桌面不可用时（套接字失活、未启用 Wayland 编译特性或缺少截屏工具），仍会退化启动并禁用桌面动作，同时说明原因。
 
 ```sh
 deskdive run --session wayland                  # 显式指定后端；也支持 --session x11
@@ -125,7 +125,7 @@ deskdive run --forget-session                   # 清除已记住的会话选择
 deskdive mcp --print-config --session wayland   # 生成的 MCP 配置命令会保留 --session
 ```
 
-原生 Wayland 支持仍在开发中，目前受 `--features wayland` 编译特性开关控制（可通过 `cargo install --locked --features wayland --git https://github.com/lymvista/DeskDive` 安装）。启用后原生 Wayland 已经支持抓屏（依赖 `grim`），但暂不支持移动鼠标、按键以及桌面悬浮 HUD。由于此时无法通过物理键鼠接管或悬浮窗展示状态，不具备输入控制能力的会话会拒绝所有会改动桌面的动作（点击、输入，以及打开链接、启动应用与切换窗口焦点），仅允许截屏观察、画框标注、等待与急停。
+原生 Wayland 支持仍在开发中，目前受 `--features wayland` 编译特性开关控制（可通过 `cargo install --locked --features wayland --git https://github.com/lymvista/DeskDive` 安装）。启用后原生 Wayland 已经支持抓屏（在 Sway、Hyprland 等 wlroots 合成器上使用 `grim`，在 KDE Plasma 上通过 KWin 的 `org.kde.KWin.ScreenShot2` 接口抓屏并在失败时回退到 `spectacle`；DeskDive 会为 KWin 的权限检查在 `~/.local/share/applications/deskdive.desktop` 注册自身），但暂不支持移动鼠标、按键以及桌面悬浮 HUD。由于此时无法通过物理键鼠接管或悬浮窗展示状态，不具备输入控制能力的会话会拒绝所有会改动桌面的动作（点击、输入，以及打开链接、启动应用与切换窗口焦点），仅允许截屏观察、画框标注、等待与急停。
 
 在原生控制与 HUD 补齐前，同时提供 XWayland 的 Wayland 桌面默认仍通过 XWayland 驱动（与此前行为一致），`deskdive doctor` 也会给出明确说明。如需强制试用原生 Wayland，请加上 `--session wayland`；若当前二进制未开启 Wayland 编译特性，系统会提示如何重新编译启用。
 
