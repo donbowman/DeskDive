@@ -15,13 +15,26 @@ use std::time::{Duration, Instant};
 
 use zbus::{Fd, OwnedVariant, Variant};
 
+use super::kwin::{self, LogicalOutput};
 use super::*;
+
+#[derive(Clone, Debug, PartialEq)]
+struct WaylandMonitor {
+    info: MonitorInfo,
+    /// Logical output rectangle from xdg-output, in the compositor's global
+    /// logical layout. Used to map a uniform Spectacle fallback capture onto
+    /// the native per-output pixel grid.
+    logical: Rect,
+}
 
 #[derive(Clone)]
 pub struct WaylandDesktop {
     core: Arc<DesktopCore>,
-    bounds: Arc<Mutex<Rect>>,
-    capture: CaptureTool,
+    monitors: Arc<Mutex<Vec<WaylandMonitor>>>,
+    capture: Arc<Mutex<CaptureTool>>,
+    /// The startup probe frame, kept until the first capture so initialization
+    /// does not pay for every monitor twice.
+    initial: Arc<Mutex<Option<RgbaImage>>>,
 }
 
 pub fn connect() -> Result<Arc<dyn DesktopBackend>, DesktopError> {
@@ -59,9 +72,22 @@ impl CaptureTool {
                 part == "kde" || part.contains("plasma")
             })
         };
-        if kde_full_session.is_some_and(|value| value.eq_ignore_ascii_case("true"))
-            || current_desktop.is_some_and(mentions_kde)
-            || desktop_session.is_some_and(mentions_kde)
+        // XDG_CURRENT_DESKTOP describes the compositor this client is actually
+        // running in. DESKTOP_SESSION and KDE_FULL_SESSION can leak in from a
+        // parent Plasma session when a nested compositor starts, so they are
+        // only consulted when XDG_CURRENT_DESKTOP is absent.
+        if let Some(current) = current_desktop
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+        {
+            return if mentions_kde(current) {
+                Self::KWin
+            } else {
+                Self::Grim
+            };
+        }
+        if desktop_session.is_some_and(mentions_kde)
+            || kde_full_session.is_some_and(|value| value.eq_ignore_ascii_case("true"))
         {
             Self::KWin
         } else {
@@ -118,12 +144,11 @@ const KWIN_SERVICE: &str = "org.kde.KWin";
 const KWIN_PATH: &str = "/org/kde/KWin/ScreenShot2";
 const KWIN_INTERFACE: &str = "org.kde.KWin.ScreenShot2";
 const KWIN_NO_AUTHORIZED: &str = "org.kde.KWin.ScreenShot2.Error.NoAuthorized";
-const KWIN_DESKTOP_FILE: &str = "deskdive.desktop";
 const KWIN_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// Runs `command` to completion, but never longer than `timeout`. On timeout
 /// the child is killed and reaped, so nothing is left running or defunct.
-fn output_within(
+pub(super) fn output_within(
     command: &mut std::process::Command,
     timeout: Duration,
 ) -> std::io::Result<std::process::Output> {
@@ -170,7 +195,9 @@ fn output_within(
 fn frame(tool: CaptureTool) -> Result<RgbaImage, DesktopError> {
     match tool {
         CaptureTool::Grim => grim_frame(),
-        CaptureTool::KWin => kwin_frame(),
+        CaptureTool::KWin => Err(DesktopError::Backend(
+            "KWin capture needs a monitor name".into(),
+        )),
         CaptureTool::Spectacle => spectacle_frame(),
     }
 }
@@ -273,7 +300,13 @@ fn spectacle_frame() -> Result<RgbaImage, DesktopError> {
     let shot = TempShot::new()?;
     let output = output_within(
         std::process::Command::new("spectacle")
-            .args(["--background", "--nonotify", "--fullscreen", "--output"])
+            .args([
+                "--background",
+                "--nonotify",
+                "--fullscreen",
+                "--new-instance",
+                "--output",
+            ])
             .arg(shot.path()),
         tool.timeout(),
     )
@@ -287,123 +320,13 @@ fn spectacle_frame() -> Result<RgbaImage, DesktopError> {
     decode_png(&bytes)
 }
 
-/// Escape an executable path into the Exec= value of a desktop entry.
-/// The file stores the string-value layer (backslashes are escaped once more)
-/// on top of the Exec quoting layer, so KService hands KWin the original path.
-fn desktop_exec_quote(path: &Path) -> Result<String, DesktopError> {
-    let text = path.to_str().ok_or_else(|| {
-        DesktopError::Unavailable("DeskDive executable path is not valid UTF-8".into())
-    })?;
-    if text.chars().any(|ch| ch.is_control()) {
-        return Err(DesktopError::Unavailable(
-            "DeskDive executable path contains a control character".into(),
-        ));
-    }
-    let mut exec = String::from("\"");
-    for ch in text.chars() {
-        match ch {
-            '"' | '`' | '$' | '\\' => {
-                exec.push('\\');
-                exec.push(ch);
-            }
-            '%' => exec.push_str("%%"),
-            _ => exec.push(ch),
-        }
-    }
-    exec.push('"');
-    Ok(exec.replace('\\', "\\\\"))
-}
-
-fn kwin_desktop_entry(exe: &Path) -> Result<String, DesktopError> {
-    Ok(format!(
-        "[Desktop Entry]\nType=Application\nName=DeskDive\nNoDisplay=true\nExec={}\nX-KDE-DBUS-Restricted-Interfaces={}\n",
-        desktop_exec_quote(exe)?,
-        KWIN_INTERFACE
-    ))
-}
-
-/// KWin only lets a process call ScreenShot2 when its executable is named in
-/// an installed desktop entry that declares the restricted D-Bus interface.
-/// Register the installed binary under the user's applications directory and
-/// refresh KService's cache. Returns false when this executable must not
-/// register itself (test harnesses and renamed copies).
-fn register_kwin_desktop_entry() -> Result<bool, DesktopError> {
-    let exe = std::env::current_exe()
-        .and_then(std::fs::canonicalize)
-        .map_err(|e| {
-            DesktopError::Unavailable(format!("cannot locate the DeskDive executable: {e}"))
-        })?;
-    // Test harnesses and renamed copies must not register themselves in the
-    // user's application menu or gain screenshot permission silently.
-    if exe.file_name().and_then(|name| name.to_str()) != Some("deskdive") {
-        return Ok(false);
-    }
-    let data_home = match std::env::var_os("XDG_DATA_HOME").filter(|value| !value.is_empty()) {
-        Some(dir) => PathBuf::from(dir),
-        None => {
-            let home = std::env::var_os("HOME")
-                .filter(|value| !value.is_empty())
-                .ok_or_else(|| {
-                    DesktopError::Unavailable(
-                        "HOME is unset; cannot register DeskDive with KWin".into(),
-                    )
-                })?;
-            PathBuf::from(home).join(".local/share")
-        }
-    };
-    let applications = data_home.join("applications");
-    let path = applications.join(KWIN_DESKTOP_FILE);
-    let content = kwin_desktop_entry(&exe)?;
-    if !std::fs::read_to_string(&path).is_ok_and(|current| current == content) {
-        std::fs::create_dir_all(&applications).map_err(|e| {
-            DesktopError::Unavailable(format!("cannot create {}: {e}", applications.display()))
-        })?;
-        let temporary =
-            applications.join(format!(".{KWIN_DESKTOP_FILE}.{}.tmp", uuid::Uuid::new_v4()));
-        std::fs::write(&temporary, content)
-            .and_then(|()| std::fs::rename(&temporary, &path))
-            .map_err(|e| {
-                let _ = std::fs::remove_file(&temporary);
-                DesktopError::Unavailable(format!("cannot write {}: {e}", path.display()))
-            })?;
-    }
-    // Refresh even when the file already matches: an earlier attempt may
-    // have written it before kbuildsycoca6 was installed or succeeded, and
-    // KWin cannot authorize us until its KService cache contains the entry.
-    let output = output_within(
-        std::process::Command::new("kbuildsycoca6").arg("--noincremental"),
-        Duration::from_secs(15),
-    )
-    .map_err(|e| match e.kind() {
-        std::io::ErrorKind::NotFound => DesktopError::Unavailable(
-            "KDE Wayland capture needs `kbuildsycoca6` to register the screenshot permission. \
-             Install kservice (pacman -S kservice, apt install kservice, dnf install kf6-kservice)"
-                .into(),
-        ),
-        std::io::ErrorKind::TimedOut => DesktopError::Unavailable(
-            "kbuildsycoca6 did not answer within 15s while registering KWin screenshot permission"
-                .into(),
-        ),
-        _ => DesktopError::Unavailable(format!("kbuildsycoca6: {e}")),
-    })?;
-    if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        let detail = stderr.trim();
-        return Err(DesktopError::Unavailable(if detail.is_empty() {
-            format!("kbuildsycoca6 exited with {}", output.status)
-        } else {
-            format!("kbuildsycoca6 failed: {detail}")
-        }));
-    }
-    Ok(true)
-}
-
 #[derive(Clone, Copy, Debug)]
 struct KWinMeta {
     format: u32,
     width: u32,
     height: u32,
     stride: u32,
+    scale: f64,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -434,11 +357,23 @@ impl KWinMeta {
                 DesktopError::Backend(format!("KWin ScreenShot2 reply has an invalid {key}"))
             })
         };
+        let scale = results.get("scale").ok_or_else(|| {
+            DesktopError::Backend("KWin ScreenShot2 reply is missing scale".into())
+        })?;
+        let scale = f64::try_from(scale).map_err(|_| {
+            DesktopError::Backend("KWin ScreenShot2 reply has an invalid scale".into())
+        })?;
+        if !scale.is_finite() || scale <= 0.0 {
+            return Err(DesktopError::Backend(format!(
+                "KWin ScreenShot2 returned invalid scale {scale}"
+            )));
+        }
         let meta = Self {
             format: get("format")?,
             width: get("width")?,
             height: get("height")?,
             stride: get("stride")?,
+            scale,
         };
         meta.layout()?;
         Ok(meta)
@@ -501,8 +436,9 @@ fn kwin_timeout() -> DesktopError {
 
 fn kwin_unauthorized_error(error: zbus::Error) -> DesktopError {
     DesktopError::Unavailable(format!(
-        "KWin ScreenShot2 did not authorize DeskDive ({}); expected \
-         an applications/deskdive.desktop entry with X-KDE-DBUS-Restricted-Interfaces={KWIN_INTERFACE}",
+        "KWin ScreenShot2 did not authorize DeskDive ({}); run \
+         `deskdive register` to install ~/.local/share/applications/deskdive.desktop \
+         with X-KDE-DBUS-Restricted-Interfaces={KWIN_INTERFACE}",
         kwin_dbus_error(error)
     ))
 }
@@ -514,23 +450,27 @@ enum KWinCallError {
 
 async fn kwin_call_once(
     connection: &zbus::Connection,
+    screen: &str,
 ) -> Result<(UnixStream, KWinMeta), KWinCallError> {
     let (read_stream, write_stream) = UnixStream::pair().map_err(|e| {
         KWinCallError::Failed(DesktopError::Backend(format!(
             "cannot create KWin screenshot socket: {e}"
         )))
     })?;
-    // native-resolution is intentionally omitted: KWin returns logical
-    // pixels (half the width and height at 2x scale), which matches this
-    // backend's coordinate grid and costs a quarter of the raw bytes.
-    let options = HashMap::from([("include-cursor", Variant::from(false))]);
-    let body = (options, Fd::from(write_stream.as_fd()));
+    // Capture each monitor at its own native pixel resolution, with its real
+    // scale reported back so capture, overlay and pointer dispatch can share
+    // one explicit pixel contract.
+    let options = HashMap::from([
+        ("include-cursor", Variant::from(false)),
+        ("native-resolution", Variant::from(true)),
+    ]);
+    let body = (screen, options, Fd::from(write_stream.as_fd()));
     let reply = connection
         .call_method(
             Some(KWIN_SERVICE),
             KWIN_PATH,
             Some(KWIN_INTERFACE),
-            "CaptureWorkspace",
+            "CaptureScreen",
             &body,
         )
         .await
@@ -554,43 +494,6 @@ async fn kwin_call_once(
     Ok((read_stream, meta))
 }
 
-async fn kwin_connect_and_call() -> Result<(UnixStream, KWinMeta), KWinCallError> {
-    let connection = zbus::Connection::session().await.map_err(|e| {
-        KWinCallError::Failed(DesktopError::Unavailable(format!(
-            "KWin ScreenShot2 cannot connect to the session bus: {e}"
-        )))
-    })?;
-    kwin_call_once(&connection).await
-}
-
-async fn kwin_retry(
-    first_error: zbus::Error,
-    expiry: Instant,
-) -> Result<(UnixStream, KWinMeta), DesktopError> {
-    let connection = zbus::Connection::session().await.map_err(|e| {
-        DesktopError::Unavailable(format!(
-            "KWin ScreenShot2 cannot connect to the session bus: {e}"
-        ))
-    })?;
-    let mut last_error = first_error;
-    let mut first = true;
-    while first || Instant::now() < expiry {
-        if !first {
-            tokio::time::sleep(Duration::from_millis(250)).await;
-            if Instant::now() >= expiry {
-                break;
-            }
-        }
-        first = false;
-        match kwin_call_once(&connection).await {
-            Ok(result) => return Ok(result),
-            Err(KWinCallError::NotAuthorized(error)) => last_error = error,
-            Err(KWinCallError::Failed(error)) => return Err(error),
-        }
-    }
-    Err(kwin_unauthorized_error(last_error))
-}
-
 fn kwin_runtime() -> Result<tokio::runtime::Runtime, DesktopError> {
     tokio::runtime::Builder::new_current_thread()
         .enable_all()
@@ -598,51 +501,85 @@ fn kwin_runtime() -> Result<tokio::runtime::Runtime, DesktopError> {
         .map_err(|e| DesktopError::Backend(format!("cannot start KWin capture runtime: {e}")))
 }
 
-fn kwin_capture_raw() -> Result<(KWinMeta, Vec<u8>), DesktopError> {
-    let deadline = Instant::now() + KWIN_TIMEOUT;
-    let runtime = kwin_runtime()?;
-    let first = runtime.block_on(async {
-        match tokio::time::timeout_at(
-            tokio::time::Instant::from_std(deadline),
-            kwin_connect_and_call(),
-        )
-        .await
-        {
-            Ok(result) => result,
-            Err(_) => Err(KWinCallError::Failed(kwin_timeout())),
-        }
-    });
-    drop(runtime);
-    match first {
-        Ok((stream, meta)) => {
-            let data = read_kwin_stream(stream, &meta, deadline)?;
-            Ok((meta, data))
-        }
-        Err(KWinCallError::Failed(error)) => Err(error),
-        Err(KWinCallError::NotAuthorized(error)) => {
-            if !register_kwin_desktop_entry()? {
-                return Err(kwin_unauthorized_error(error));
-            }
-            let retry_deadline = Instant::now() + KWIN_TIMEOUT;
-            let auth_expiry = retry_deadline.min(Instant::now() + Duration::from_secs(5));
-            let runtime = kwin_runtime()?;
-            let retried = runtime.block_on(async {
-                match tokio::time::timeout_at(
-                    tokio::time::Instant::from_std(retry_deadline),
-                    kwin_retry(error, auth_expiry),
-                )
-                .await
-                {
-                    Ok(result) => result,
-                    Err(_) => Err(kwin_timeout()),
-                }
-            });
-            drop(runtime);
-            let (stream, meta) = retried?;
-            let data = read_kwin_stream(stream, &meta, retry_deadline)?;
-            Ok((meta, data))
-        }
+/// One native-resolution monitor capture plus the compositor's reported scale.
+struct KWinCapture {
+    image: RgbaImage,
+    scale: f64,
+}
+
+/// Capture all requested screens with one runtime and one D-Bus connection.
+/// The caller supplies one deadline shared by every monitor in this frame.
+fn kwin_capture_screens(
+    screens: &[String],
+    deadline: Instant,
+) -> Result<Vec<(String, KWinCapture)>, DesktopError> {
+    if screens.is_empty() {
+        return Ok(Vec::new());
     }
+    if deadline <= Instant::now() {
+        return Err(kwin_timeout());
+    }
+    let (sender, receiver) = mpsc::sync_channel(1);
+    let names = screens.to_vec();
+    std::thread::Builder::new()
+        .name("kwin-screenshot".into())
+        .spawn(move || {
+            let result = (|| {
+                let runtime = kwin_runtime()?;
+                let result = runtime.block_on(async {
+                    let connection = match tokio::time::timeout_at(
+                        tokio::time::Instant::from_std(deadline),
+                        zbus::Connection::session(),
+                    )
+                    .await
+                    {
+                        Ok(Ok(connection)) => connection,
+                        Ok(Err(error)) => {
+                            return Err(DesktopError::Unavailable(format!(
+                                "KWin ScreenShot2 cannot connect to the session bus: {error}"
+                            )));
+                        }
+                        Err(_) => return Err(kwin_timeout()),
+                    };
+                    let mut output = Vec::with_capacity(names.len());
+                    for screen in &names {
+                        if Instant::now() >= deadline {
+                            return Err(kwin_timeout());
+                        }
+                        let call = tokio::time::timeout_at(
+                            tokio::time::Instant::from_std(deadline),
+                            kwin_call_once(&connection, screen),
+                        )
+                        .await;
+                        let (stream, meta) = match call {
+                            Ok(Ok(reply)) => reply,
+                            Ok(Err(KWinCallError::NotAuthorized(error))) => {
+                                return Err(kwin_unauthorized_error(error));
+                            }
+                            Ok(Err(KWinCallError::Failed(error))) => return Err(error),
+                            Err(_) => return Err(kwin_timeout()),
+                        };
+                        let data = read_kwin_stream(stream, &meta, deadline)?;
+                        let image = decode_kwin_frame(meta, data)?;
+                        output.push((
+                            screen.clone(),
+                            KWinCapture {
+                                image,
+                                scale: meta.scale,
+                            },
+                        ));
+                    }
+                    Ok(output)
+                });
+                drop(runtime);
+                result
+            })();
+            let _ = sender.send(result);
+        })
+        .map_err(|e| DesktopError::Backend(format!("cannot start KWin capture thread: {e}")))?;
+    receiver
+        .recv()
+        .map_err(|_| DesktopError::Backend("KWin ScreenShot2 worker stopped unexpectedly".into()))?
 }
 
 fn read_kwin_stream(
@@ -769,20 +706,6 @@ fn decode_kwin_frame(meta: KWinMeta, mut data: Vec<u8>) -> Result<RgbaImage, Des
     })
 }
 
-fn kwin_frame() -> Result<RgbaImage, DesktopError> {
-    let (sender, receiver) = mpsc::sync_channel(1);
-    std::thread::Builder::new()
-        .name("kwin-screenshot".into())
-        .spawn(move || {
-            let result = kwin_capture_raw().and_then(|(meta, data)| decode_kwin_frame(meta, data));
-            let _ = sender.send(result);
-        })
-        .map_err(|e| DesktopError::Backend(format!("cannot start KWin capture thread: {e}")))?;
-    receiver
-        .recv()
-        .map_err(|_| DesktopError::Backend("KWin ScreenShot2 worker stopped unexpectedly".into()))?
-}
-
 fn extent(frame: &RgbaImage) -> Rect {
     Rect {
         x: 0,
@@ -792,35 +715,509 @@ fn extent(frame: &RgbaImage) -> Rect {
     }
 }
 
+fn overlaps(a: Rect, b: Rect) -> bool {
+    let end = |start: i32, len: u32| i64::from(start) + i64::from(len);
+    i64::from(a.x) < end(b.x, b.width)
+        && i64::from(b.x) < end(a.x, a.width)
+        && i64::from(a.y) < end(b.y, b.height)
+        && i64::from(b.y) < end(a.y, a.height)
+}
+
+fn sum_rects<'a>(rects: impl Iterator<Item = &'a Rect>, what: &str) -> Result<Rect, DesktopError> {
+    let mut iter = rects;
+    let first = iter
+        .next()
+        .ok_or_else(|| DesktopError::Unavailable(format!("no {what}")))?;
+    if first.width == 0 || first.height == 0 {
+        return Err(DesktopError::Backend(format!("empty {what} rectangle")));
+    }
+    let mut left = i64::from(first.x);
+    let mut top = i64::from(first.y);
+    let mut right = left + i64::from(first.width);
+    let mut bottom = top + i64::from(first.height);
+    for rect in iter {
+        if rect.width == 0 || rect.height == 0 {
+            return Err(DesktopError::Backend(format!("empty {what} rectangle")));
+        }
+        left = left.min(i64::from(rect.x));
+        top = top.min(i64::from(rect.y));
+        right = right.max(i64::from(rect.x) + i64::from(rect.width));
+        bottom = bottom.max(i64::from(rect.y) + i64::from(rect.height));
+    }
+    let width = u32::try_from(right - left)
+        .map_err(|_| DesktopError::Backend(format!("{what} width overflow")))?;
+    let height = u32::try_from(bottom - top)
+        .map_err(|_| DesktopError::Backend(format!("{what} height overflow")))?;
+    let x = i32::try_from(left).map_err(|_| DesktopError::Backend(format!("{what} x overflow")))?;
+    let y = i32::try_from(top).map_err(|_| DesktopError::Backend(format!("{what} y overflow")))?;
+    Ok(Rect {
+        x,
+        y,
+        width,
+        height,
+    })
+}
+
+fn monitor_union(monitors: &[WaylandMonitor]) -> Result<Rect, DesktopError> {
+    sum_rects(monitors.iter().map(|m| &m.info.bounds), "monitor bounds")
+}
+
+fn logical_union(monitors: &[WaylandMonitor]) -> Result<Rect, DesktopError> {
+    sum_rects(
+        monitors.iter().map(|m| &m.logical),
+        "logical monitor bounds",
+    )
+}
+
+struct MonitorFact {
+    name: String,
+    logical: Rect,
+    native: (u32, u32),
+    scale: f64,
+}
+
+fn place_monitors(mut facts: Vec<MonitorFact>) -> Result<Vec<WaylandMonitor>, DesktopError> {
+    if facts.is_empty() {
+        return Err(DesktopError::Unavailable("no Wayland monitors".into()));
+    }
+    let left = facts.iter().map(|f| f.logical.x).min().unwrap();
+    let top = facts.iter().map(|f| f.logical.y).min().unwrap();
+    let mut peak_x = 0.0_f64;
+    let mut peak_y = 0.0_f64;
+    for fact in &facts {
+        if !fact.scale.is_finite() || fact.scale <= 0.0 {
+            return Err(DesktopError::Backend(format!(
+                "monitor {} has invalid scale {}",
+                fact.name, fact.scale
+            )));
+        }
+        if fact.logical.width == 0 || fact.logical.height == 0 {
+            return Err(DesktopError::Backend(format!(
+                "monitor {} has an empty logical rectangle",
+                fact.name
+            )));
+        }
+        peak_x = peak_x
+            .max(fact.scale)
+            .max(f64::from(fact.native.0) / f64::from(fact.logical.width));
+        peak_y = peak_y
+            .max(fact.scale)
+            .max(f64::from(fact.native.1) / f64::from(fact.logical.height));
+    }
+    if !peak_x.is_finite() || !peak_y.is_finite() || peak_x <= 0.0 || peak_y <= 0.0 {
+        return Err(DesktopError::Backend("invalid monitor scale factor".into()));
+    }
+    facts.sort_by(|a, b| {
+        (a.logical.x, a.logical.y, &a.name).cmp(&(b.logical.x, b.logical.y, &b.name))
+    });
+    let mut monitors = Vec::with_capacity(facts.len());
+    for (index, fact) in facts.into_iter().enumerate() {
+        let (width, height) = fact.native;
+        if width == 0 || height == 0 {
+            return Err(DesktopError::Backend(format!(
+                "monitor {} has invalid native size {width}x{height}",
+                fact.name
+            )));
+        }
+        // Ceil placement so rounded-down xdg-output logical sizes cannot make
+        // a native-width monitor intrude into its neighbour.
+        let x = ((i64::from(fact.logical.x) - i64::from(left)) as f64 * peak_x).ceil();
+        let y = ((i64::from(fact.logical.y) - i64::from(top)) as f64 * peak_y).ceil();
+        if !x.is_finite()
+            || !y.is_finite()
+            || x < f64::from(i32::MIN)
+            || x > f64::from(i32::MAX)
+            || y < f64::from(i32::MIN)
+            || y > f64::from(i32::MAX)
+        {
+            return Err(DesktopError::Backend(format!(
+                "monitor {} position is outside the desktop",
+                fact.name
+            )));
+        }
+        let bounds = Rect {
+            x: x.round() as i32,
+            y: y.round() as i32,
+            width,
+            height,
+        };
+        if bounds.x.checked_add_unsigned(width - 1).is_none()
+            || bounds.y.checked_add_unsigned(height - 1).is_none()
+        {
+            return Err(DesktopError::Backend(format!(
+                "monitor {} bounds overflow",
+                fact.name
+            )));
+        }
+        monitors.push(WaylandMonitor {
+            info: MonitorInfo {
+                id: fact.name,
+                bounds,
+                scale_factor: fact.scale,
+                primary: index == 0,
+            },
+            logical: fact.logical,
+        });
+    }
+    Ok(monitors)
+}
+
+fn fallback_monitors_from_outputs(
+    outputs: &[LogicalOutput],
+) -> Result<Vec<WaylandMonitor>, DesktopError> {
+    place_monitors(
+        outputs
+            .iter()
+            .map(|output| MonitorFact {
+                name: output.name.clone(),
+                logical: output.logical,
+                native: output.native,
+                scale: output.scale,
+            })
+            .collect(),
+    )
+}
+
+fn init_kwin_monitors(
+    outputs: &[LogicalOutput],
+) -> Result<(Vec<WaylandMonitor>, RgbaImage), DesktopError> {
+    let deadline = Instant::now() + KWIN_TIMEOUT;
+    let names: Vec<String> = outputs.iter().map(|output| output.name.clone()).collect();
+    let captures = kwin_capture_screens(&names, deadline)?;
+    let mut by_name: HashMap<String, KWinCapture> = captures.into_iter().collect();
+    let mut facts = Vec::with_capacity(outputs.len());
+    for output in outputs {
+        let captured = by_name.get(&output.name).ok_or_else(|| {
+            DesktopError::Backend(format!(
+                "KWin ScreenShot2 did not return screen {}",
+                output.name
+            ))
+        })?;
+        facts.push(MonitorFact {
+            name: output.name.clone(),
+            logical: output.logical,
+            native: captured.image.dimensions(),
+            scale: captured.scale,
+        });
+    }
+    let monitors = place_monitors(facts)?;
+    let bounds = monitor_union(&monitors)?;
+    let mut first = blank_canvas(bounds)?;
+    for monitor in &monitors {
+        let captured = by_name.remove(&monitor.info.id).ok_or_else(|| {
+            DesktopError::Backend(format!(
+                "KWin ScreenShot2 did not return screen {}",
+                monitor.info.id
+            ))
+        })?;
+        copy_monitor(&mut first, bounds, &captured.image, monitor.info.bounds);
+    }
+    Ok((monitors, first))
+}
+
+fn copy_monitor(canvas: &mut RgbaImage, bounds: Rect, source: &RgbaImage, monitor: Rect) {
+    let left = i64::from(bounds.x).max(i64::from(monitor.x));
+    let top = i64::from(bounds.y).max(i64::from(monitor.y));
+    let right = (i64::from(bounds.x) + i64::from(bounds.width))
+        .min(i64::from(monitor.x) + i64::from(monitor.width));
+    let bottom = (i64::from(bounds.y) + i64::from(bounds.height))
+        .min(i64::from(monitor.y) + i64::from(monitor.height));
+    if right <= left || bottom <= top {
+        return;
+    }
+    let width = (right - left) as usize;
+    let height = (bottom - top) as usize;
+    let src_x = (left - i64::from(monitor.x)) as u32;
+    let src_y = (top - i64::from(monitor.y)) as u32;
+    let dst_x = (left - i64::from(bounds.x)) as u32;
+    let dst_y = (top - i64::from(bounds.y)) as u32;
+    let row_bytes = width * 4;
+    let src_width = source.width() as usize;
+    let dst_width = canvas.width() as usize;
+    let source_bytes = source.as_raw();
+    let target = canvas.as_mut();
+    for row in 0..height {
+        let src_start = ((src_y as usize + row) * src_width + src_x as usize) * 4;
+        let dst_start = ((dst_y as usize + row) * dst_width + dst_x as usize) * 4;
+        target[dst_start..dst_start + row_bytes]
+            .copy_from_slice(&source_bytes[src_start..src_start + row_bytes]);
+    }
+}
+
+fn blank_canvas(bounds: Rect) -> Result<RgbaImage, DesktopError> {
+    if bounds.width == 0 || bounds.height == 0 {
+        return Err(DesktopError::InvalidInput(format!("bounds {bounds:?}")));
+    }
+    let pixels = (bounds.width as usize)
+        .checked_mul(bounds.height as usize)
+        .and_then(|count| count.checked_mul(4))
+        .ok_or_else(|| DesktopError::Backend("capture canvas is too large".into()))?;
+    if pixels > 1 << 30 {
+        return Err(DesktopError::Backend(format!(
+            "capture canvas is too large ({} bytes)",
+            pixels
+        )));
+    }
+    Ok(RgbaImage::from_pixel(
+        bounds.width,
+        bounds.height,
+        image::Rgba([0, 0, 0, 255]),
+    ))
+}
+
+fn capture_targets(
+    monitors: &[WaylandMonitor],
+    bounds: Rect,
+) -> Result<Vec<&WaylandMonitor>, DesktopError> {
+    if bounds.width == 0
+        || bounds.height == 0
+        || bounds.x.checked_add_unsigned(bounds.width - 1).is_none()
+        || bounds.y.checked_add_unsigned(bounds.height - 1).is_none()
+    {
+        return Err(DesktopError::InvalidInput(format!("bounds {bounds:?}")));
+    }
+    let hit: Vec<&WaylandMonitor> = monitors
+        .iter()
+        .filter(|monitor| overlaps(monitor.info.bounds, bounds))
+        .collect();
+    if hit.is_empty() {
+        return Err(DesktopError::Backend(
+            "capture bounds are outside every monitor".into(),
+        ));
+    }
+    Ok(hit)
+}
+
+fn capture_kwin_region(
+    monitors: &[WaylandMonitor],
+    bounds: Rect,
+) -> Result<RgbaImage, DesktopError> {
+    let hit = capture_targets(monitors, bounds)?;
+    let mut canvas = blank_canvas(bounds)?;
+    let deadline = Instant::now() + KWIN_TIMEOUT;
+    let names: Vec<String> = hit.iter().map(|monitor| monitor.info.id.clone()).collect();
+    let captures = kwin_capture_screens(&names, deadline)?;
+    for monitor in hit {
+        let (_, captured) = captures
+            .iter()
+            .find(|(name, _)| name == &monitor.info.id)
+            .ok_or_else(|| {
+                DesktopError::Backend(format!(
+                    "KWin ScreenShot2 did not return screen {}",
+                    monitor.info.id
+                ))
+            })?;
+        if captured.image.dimensions() != (monitor.info.bounds.width, monitor.info.bounds.height) {
+            return Err(DesktopError::Backend(format!(
+                "KWin ScreenShot2 screen {} returned {}x{}, expected {}x{}",
+                monitor.info.id,
+                captured.image.width(),
+                captured.image.height(),
+                monitor.info.bounds.width,
+                monitor.info.bounds.height
+            )));
+        }
+        if (captured.scale - monitor.info.scale_factor).abs() > 0.02 {
+            return Err(DesktopError::Backend(format!(
+                "KWin ScreenShot2 screen {} changed scale from {} to {}",
+                monitor.info.id, monitor.info.scale_factor, captured.scale
+            )));
+        }
+        copy_monitor(&mut canvas, bounds, &captured.image, monitor.info.bounds);
+    }
+    Ok(canvas)
+}
+
+fn capture_spectacle_region(
+    monitors: &[WaylandMonitor],
+    bounds: Rect,
+) -> Result<RgbaImage, DesktopError> {
+    // Reject invalid regions and empty monitor hits before paying for a
+    // multi-second Spectacle subprocess.
+    capture_targets(monitors, bounds)?;
+    logical_union(monitors)?;
+    let frame = spectacle_frame()?;
+    map_spectacle_frame(&frame, monitors, bounds)
+}
+
+fn map_spectacle_frame(
+    frame: &RgbaImage,
+    monitors: &[WaylandMonitor],
+    bounds: Rect,
+) -> Result<RgbaImage, DesktopError> {
+    let workspace = logical_union(monitors)?;
+    let scale_x = f64::from(frame.width()) / f64::from(workspace.width);
+    let scale_y = f64::from(frame.height()) / f64::from(workspace.height);
+    if !scale_x.is_finite()
+        || !scale_y.is_finite()
+        || scale_x <= 0.0
+        || scale_y <= 0.0
+        || (scale_x - scale_y).abs() > 0.02
+    {
+        return Err(DesktopError::Backend(format!(
+            "spectacle returned {}x{} for logical desktop {}x{}; cannot map it onto the native monitor grid",
+            frame.width(),
+            frame.height(),
+            workspace.width,
+            workspace.height
+        )));
+    }
+    let hit = capture_targets(monitors, bounds)?;
+    let mut canvas = blank_canvas(bounds)?;
+    for monitor in hit {
+        let logical = monitor.logical;
+        let sx = ((i64::from(logical.x) - i64::from(workspace.x)) as f64 * scale_x).round() as i64;
+        let sy = ((i64::from(logical.y) - i64::from(workspace.y)) as f64 * scale_y).round() as i64;
+        let sw = (f64::from(logical.width) * scale_x).round() as i64;
+        let sh = (f64::from(logical.height) * scale_y).round() as i64;
+        let left = i64::from(bounds.x).max(i64::from(monitor.info.bounds.x));
+        let top = i64::from(bounds.y).max(i64::from(monitor.info.bounds.y));
+        let right = (i64::from(bounds.x) + i64::from(bounds.width))
+            .min(i64::from(monitor.info.bounds.x) + i64::from(monitor.info.bounds.width));
+        let bottom = (i64::from(bounds.y) + i64::from(bounds.height))
+            .min(i64::from(monitor.info.bounds.y) + i64::from(monitor.info.bounds.height));
+        if right <= left || bottom <= top || sw <= 0 || sh <= 0 {
+            continue;
+        }
+        let frame_stride = frame.width() as usize;
+        let canvas_stride = canvas.width() as usize;
+        let source = frame.as_raw();
+        let target = canvas.as_mut();
+        let source_xs: Vec<usize> = (left..right)
+            .map(|dx| {
+                let monitor_x = (dx - i64::from(monitor.info.bounds.x)) as u64;
+                (sx + (monitor_x * sw as u64 / u64::from(monitor.info.bounds.width)) as i64)
+                    .clamp(0, i64::from(frame.width()) - 1) as usize
+            })
+            .collect();
+        let dst_x0 = (left - i64::from(bounds.x)) as usize;
+        for dy in top..bottom {
+            let monitor_y = (dy - i64::from(monitor.info.bounds.y)) as u64;
+            let source_y = (sy
+                + (monitor_y * sh as u64 / u64::from(monitor.info.bounds.height)) as i64)
+                .clamp(0, i64::from(frame.height()) - 1) as usize;
+            let source_row = source_y * frame_stride * 4;
+            let dst_row = ((dy - i64::from(bounds.y)) as usize * canvas_stride + dst_x0) * 4;
+            for (offset, source_x) in source_xs.iter().enumerate() {
+                let src = source_row + source_x * 4;
+                let dst = dst_row + offset * 4;
+                target[dst..dst + 4].copy_from_slice(&source[src..src + 4]);
+            }
+        }
+    }
+    Ok(canvas)
+}
+
+fn take_initial(cache: &Mutex<Option<RgbaImage>>, bounds: Rect) -> Option<RgbaImage> {
+    if bounds.width == 0 || bounds.height == 0 || bounds.x < 0 || bounds.y < 0 {
+        return None;
+    }
+    let mut cache = cache.lock().unwrap();
+    let image = cache.as_ref()?;
+    let left = u32::try_from(bounds.x).ok()?;
+    let top = u32::try_from(bounds.y).ok()?;
+    let right = left.checked_add(bounds.width)?;
+    let bottom = top.checked_add(bounds.height)?;
+    if right > image.width() || bottom > image.height() {
+        return None;
+    }
+    let image = cache.take()?;
+    if left == 0 && top == 0 && bounds.width == image.width() && bounds.height == image.height() {
+        Some(image)
+    } else {
+        Some(image::imageops::crop_imm(&image, left, top, bounds.width, bounds.height).to_image())
+    }
+}
+
 fn unavailable() -> DesktopError {
     DesktopError::Unavailable("Wayland input".into())
+}
+
+fn kwin_error_is_unavailable(error: &DesktopError) -> bool {
+    matches!(error, DesktopError::Unavailable(_))
 }
 
 impl WaylandDesktop {
     pub fn new() -> Result<Self, DesktopError> {
         let detected = CaptureTool::detect();
-        let (capture, first) = match frame(detected) {
-            Ok(first) => (detected, first),
-            Err(primary) if detected == CaptureTool::KWin => match frame(CaptureTool::Spectacle) {
-                Ok(first) => {
-                    tracing::warn!(
-                        "KWin ScreenShot2 capture failed ({primary}); falling back to spectacle"
-                    );
-                    (CaptureTool::Spectacle, first)
-                }
-                Err(fallback) => {
-                    return Err(DesktopError::Unavailable(format!(
-                        "{primary}; spectacle fallback also failed: {fallback}"
-                    )));
-                }
+        if detected == CaptureTool::KWin {
+            return Self::new_kwin();
+        }
+        let first = frame(CaptureTool::Grim)?;
+        let bounds = extent(&first);
+        let monitor = WaylandMonitor {
+            info: MonitorInfo {
+                id: "wayland".into(),
+                bounds,
+                scale_factor: 1.0,
+                primary: true,
             },
-            Err(error) => return Err(error),
+            logical: bounds,
         };
         Ok(Self {
             core: Arc::default(),
-            bounds: Arc::new(Mutex::new(extent(&first))),
-            capture,
+            monitors: Arc::new(Mutex::new(vec![monitor])),
+            capture: Arc::new(Mutex::new(CaptureTool::Grim)),
+            initial: Arc::new(Mutex::new(Some(first))),
         })
+    }
+
+    fn new_kwin() -> Result<Self, DesktopError> {
+        let outputs = match kwin::logical_outputs() {
+            Ok(outputs) => outputs,
+            Err(discovery) => {
+                let first = spectacle_frame().map_err(|fallback| {
+                    DesktopError::Unavailable(format!(
+                        "{discovery}; spectacle fallback also failed: {fallback}"
+                    ))
+                })?;
+                let bounds = extent(&first);
+                tracing::warn!(
+                    "KWin output discovery failed ({discovery}); using spectacle fallback"
+                );
+                let monitor = WaylandMonitor {
+                    info: MonitorInfo {
+                        id: "wayland".into(),
+                        bounds,
+                        scale_factor: 1.0,
+                        primary: true,
+                    },
+                    logical: bounds,
+                };
+                return Ok(Self {
+                    core: Arc::default(),
+                    monitors: Arc::new(Mutex::new(vec![monitor])),
+                    capture: Arc::new(Mutex::new(CaptureTool::Spectacle)),
+                    initial: Arc::new(Mutex::new(Some(first))),
+                });
+            }
+        };
+        match init_kwin_monitors(&outputs) {
+            Ok((monitors, first)) => Ok(Self {
+                core: Arc::default(),
+                monitors: Arc::new(Mutex::new(monitors)),
+                capture: Arc::new(Mutex::new(CaptureTool::KWin)),
+                initial: Arc::new(Mutex::new(Some(first))),
+            }),
+            Err(primary) => {
+                let monitors = fallback_monitors_from_outputs(&outputs)?;
+                let bounds = monitor_union(&monitors)?;
+                let first = capture_spectacle_region(&monitors, bounds).map_err(|fallback| {
+                    DesktopError::Unavailable(format!(
+                        "{primary}; spectacle fallback also failed: {fallback}"
+                    ))
+                })?;
+                tracing::warn!(
+                    "KWin ScreenShot2 capture failed ({primary}); falling back to spectacle"
+                );
+                Ok(Self {
+                    core: Arc::default(),
+                    monitors: Arc::new(Mutex::new(monitors)),
+                    capture: Arc::new(Mutex::new(CaptureTool::Spectacle)),
+                    initial: Arc::new(Mutex::new(Some(first))),
+                })
+            }
+        }
     }
 }
 
@@ -830,21 +1227,59 @@ impl Driver for WaylandDesktop {
     }
 
     fn capture_backend(&self) -> Option<&'static str> {
-        Some(self.capture.name())
+        Some(self.capture.lock().unwrap().name())
     }
 
     fn monitors(&self) -> Result<Vec<MonitorInfo>, DesktopError> {
-        Ok(vec![MonitorInfo {
-            id: "wayland".into(),
-            bounds: *self.bounds.lock().unwrap(),
-            scale_factor: 1.0,
-            primary: true,
-        }])
+        Ok(self
+            .monitors
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|monitor| monitor.info.clone())
+            .collect())
     }
-    fn capture(&self, _: Rect) -> Result<RgbaImage, DesktopError> {
-        let image = frame(self.capture)?;
-        *self.bounds.lock().unwrap() = extent(&image);
-        Ok(image)
+    fn capture(&self, bounds: Rect) -> Result<RgbaImage, DesktopError> {
+        if let Some(image) = take_initial(&self.initial, bounds) {
+            return Ok(image);
+        }
+        let tool = *self.capture.lock().unwrap();
+        match tool {
+            CaptureTool::Grim => {
+                let image = frame(CaptureTool::Grim)?;
+                if let Some(monitor) = self.monitors.lock().unwrap().first_mut() {
+                    let bounds = extent(&image);
+                    monitor.info.bounds = bounds;
+                    monitor.logical = bounds;
+                }
+                Ok(image)
+            }
+            CaptureTool::Spectacle => {
+                let monitors = self.monitors.lock().unwrap().clone();
+                capture_spectacle_region(&monitors, bounds)
+            }
+            CaptureTool::KWin => {
+                let monitors = self.monitors.lock().unwrap().clone();
+                match capture_kwin_region(&monitors, bounds) {
+                    Ok(image) => Ok(image),
+                    Err(primary) if kwin_error_is_unavailable(&primary) => {
+                        match capture_spectacle_region(&monitors, bounds) {
+                            Ok(image) => {
+                                tracing::warn!(
+                                    "KWin ScreenShot2 capture failed ({primary}); falling back to spectacle"
+                                );
+                                *self.capture.lock().unwrap() = CaptureTool::Spectacle;
+                                Ok(image)
+                            }
+                            Err(fallback) => Err(DesktopError::Unavailable(format!(
+                                "{primary}; spectacle fallback also failed: {fallback}"
+                            ))),
+                        }
+                    }
+                    Err(primary) => Err(primary),
+                }
+            }
+        }
     }
     fn active_window(&self) -> Result<Option<WindowInfo>, DesktopError> {
         Ok(None)
@@ -882,21 +1317,33 @@ impl Driver for WaylandDesktop {
 
 #[cfg(test)]
 mod tests {
+    use std::io::Write as _;
+
     use futures::{FutureExt, StreamExt};
 
     use super::*;
 
     /// Built directly, so no capture helper or compositor is needed.
     fn desktop() -> WaylandDesktop {
+        let bounds = Rect {
+            x: 0,
+            y: 0,
+            width: 1,
+            height: 1,
+        };
         WaylandDesktop {
             core: Arc::default(),
-            bounds: Arc::new(Mutex::new(Rect {
-                x: 0,
-                y: 0,
-                width: 1,
-                height: 1,
-            })),
-            capture: CaptureTool::Grim,
+            monitors: Arc::new(Mutex::new(vec![WaylandMonitor {
+                info: MonitorInfo {
+                    id: "wayland".into(),
+                    bounds,
+                    scale_factor: 1.0,
+                    primary: true,
+                },
+                logical: bounds,
+            }])),
+            capture: Arc::new(Mutex::new(CaptureTool::Grim)),
+            initial: Arc::new(Mutex::new(None)),
         }
     }
 
@@ -906,6 +1353,7 @@ mod tests {
         for (current, session, full) in [
             (Some("KDE"), None, None),
             (Some("KDE:GNOME"), None, None),
+            (Some("KDE"), Some("gnome"), Some("false")),
             (Some("plasma"), None, None),
             (None, Some("plasma"), None),
             (
@@ -925,6 +1373,7 @@ mod tests {
             (Some("Hyprland"), None, None),
             (Some("sway"), None, None),
             (Some("GNOME"), Some("gnome"), Some("false")),
+            (Some("sway"), Some("plasma"), Some("true")),
             (None, None, None),
         ] {
             assert_eq!(
@@ -972,24 +1421,87 @@ mod tests {
         );
     }
 
+    fn kwin_results(pairs: &[(&str, Variant<'_>)]) -> HashMap<String, OwnedVariant> {
+        pairs
+            .iter()
+            .map(|(key, value)| {
+                (
+                    (*key).to_owned(),
+                    OwnedVariant::try_from(value.try_clone().unwrap()).unwrap(),
+                )
+            })
+            .collect()
+    }
+
     #[test]
-    fn the_kwin_desktop_entry_declares_the_interface_and_quotes_exec() {
-        let entry = kwin_desktop_entry(Path::new("/home/me/My Apps/desk dive")).unwrap();
-        assert!(entry.contains("Type=Application\n"));
-        assert!(entry.contains("X-KDE-DBUS-Restricted-Interfaces=org.kde.KWin.ScreenShot2\n"));
-        assert!(
-            entry.contains("Exec=\"/home/me/My Apps/desk dive\"\n"),
-            "{entry}"
-        );
-        assert_eq!(
-            desktop_exec_quote(Path::new("/tmp/a$b`c\"d\\e")).unwrap(),
-            r#""/tmp/a\\$b\\`c\\"d\\\\e""#
-        );
-        assert_eq!(
-            desktop_exec_quote(Path::new("/tmp/100%")).unwrap(),
-            r#""/tmp/100%%""#
-        );
-        assert!(desktop_exec_quote(Path::new("/tmp/a\nb")).is_err());
+    fn kwin_meta_requires_a_valid_scale_and_reads_the_screen_reply() {
+        let results = kwin_results(&[
+            ("type", Variant::from("raw")),
+            ("format", Variant::from(16u32)),
+            ("width", Variant::from(1440u32)),
+            ("height", Variant::from(2560u32)),
+            ("stride", Variant::from(5760u32)),
+            ("scale", Variant::from(1.2f64)),
+        ]);
+        let meta = KWinMeta::from_results(&results).unwrap();
+        assert_eq!((meta.width, meta.height, meta.stride), (1440, 2560, 5760));
+        assert!((meta.scale - 1.2).abs() < f64::EPSILON);
+
+        let missing_scale = kwin_results(&[
+            ("type", Variant::from("raw")),
+            ("format", Variant::from(16u32)),
+            ("width", Variant::from(1u32)),
+            ("height", Variant::from(1u32)),
+            ("stride", Variant::from(4u32)),
+        ]);
+        assert!(KWinMeta::from_results(&missing_scale).is_err());
+
+        let bad_scale = kwin_results(&[
+            ("type", Variant::from("raw")),
+            ("format", Variant::from(16u32)),
+            ("width", Variant::from(1u32)),
+            ("height", Variant::from(1u32)),
+            ("stride", Variant::from(4u32)),
+            ("scale", Variant::from(0.0f64)),
+        ]);
+        assert!(KWinMeta::from_results(&bad_scale).is_err());
+
+        let png = kwin_results(&[("type", Variant::from("png"))]);
+        assert!(KWinMeta::from_results(&png).is_err());
+    }
+
+    #[test]
+    fn the_kwin_stream_reader_handles_split_writes_truncation_and_timeout() {
+        let meta = KWinMeta {
+            format: 16,
+            width: 2,
+            height: 1,
+            stride: 8,
+            scale: 1.0,
+        };
+        let (read, mut write) = UnixStream::pair().unwrap();
+        let writer = std::thread::spawn(move || {
+            write.write_all(&[1, 2, 3, 4, 5, 6, 7, 8]).unwrap();
+        });
+        let data = read_kwin_stream(read, &meta, Instant::now() + Duration::from_secs(2)).unwrap();
+        writer.join().unwrap();
+        assert_eq!(data, vec![1, 2, 3, 4, 5, 6, 7, 8]);
+
+        let (read, mut write) = UnixStream::pair().unwrap();
+        write.write_all(&[1, 2, 3]).unwrap();
+        drop(write);
+        let error =
+            read_kwin_stream(read, &meta, Instant::now() + Duration::from_secs(2)).unwrap_err();
+        let message = error.to_string();
+        assert!(message.contains("truncated"), "{message}");
+
+        let (read, _write) = UnixStream::pair().unwrap();
+        let started = Instant::now();
+        let error =
+            read_kwin_stream(read, &meta, Instant::now() + Duration::from_millis(150)).unwrap_err();
+        assert!(started.elapsed() < Duration::from_secs(2));
+        let message = error.to_string();
+        assert!(message.contains("did not answer"), "{message}");
     }
 
     #[test]
@@ -1000,6 +1512,7 @@ mod tests {
                 width: 2,
                 height: 1,
                 stride: 12,
+                scale: 1.0,
             };
             // Two pixels per row, with four bytes of row padding.
             let data = vec![
@@ -1031,6 +1544,7 @@ mod tests {
             width: 1,
             height: 1,
             stride: 4,
+            scale: 1.0,
         };
         assert!(decode_kwin_frame(meta, vec![0; 4]).is_err());
     }
@@ -1042,6 +1556,7 @@ mod tests {
             width: 2,
             height: 2,
             stride: 12,
+            scale: 1.0,
         };
         let data = vec![
             10, 20, 30, 0, 40, 50, 60, 0, 99, 99, 99, 99, 70, 80, 90, 0, 11, 22, 33, 0, 88, 88, 88,
@@ -1060,6 +1575,7 @@ mod tests {
             width: 3,
             height: 1,
             stride: 12,
+            scale: 1.0,
         };
         let image = decode_kwin_frame(meta, vec![0, 0, 0, 0, 128, 64, 32, 128, 200, 200, 200, 100])
             .unwrap();
@@ -1073,6 +1589,7 @@ mod tests {
             width: 1,
             height: 1,
             stride: 4,
+            scale: 1.0,
         };
         let image = decode_kwin_frame(meta, vec![128, 64, 32, 128]).unwrap();
         assert_eq!(image[(0, 0)], image::Rgba([64, 128, 255, 128]));
@@ -1141,6 +1658,304 @@ mod tests {
         let mut command = std::process::Command::new("deskdive-no-such-tool");
         let error = output_within(&mut command, Duration::from_secs(1)).unwrap_err();
         assert_eq!(error.kind(), std::io::ErrorKind::NotFound);
+    }
+
+    #[test]
+    fn native_monitors_keep_their_pixels_and_never_overlap() {
+        let logical = |x, y, width, height| Rect {
+            x,
+            y,
+            width,
+            height,
+        };
+        let monitors = place_monitors(vec![
+            MonitorFact {
+                name: "left".into(),
+                logical: logical(0, 0, 3840, 1600),
+                native: (3840, 1600),
+                scale: 1.0,
+            },
+            MonitorFact {
+                name: "right".into(),
+                logical: logical(3840, 0, 1200, 2133),
+                native: (1440, 2560),
+                scale: 1.2,
+            },
+            MonitorFact {
+                name: "bottom".into(),
+                logical: logical(1434, 1600, 1600, 900),
+                native: (1600, 900),
+                scale: 1.0,
+            },
+        ])
+        .unwrap();
+        let find = |id: &str| monitors.iter().find(|m| m.info.id == id).unwrap();
+        let left = find("left");
+        let right = find("right");
+        let bottom = find("bottom");
+        assert_eq!(left.info.bounds, logical(0, 0, 3840, 1600));
+        assert_eq!(right.info.bounds, logical(4608, 0, 1440, 2560));
+        assert_eq!(bottom.info.bounds, logical(1721, 1921, 1600, 900));
+        assert_eq!(right.info.scale_factor, 1.2);
+        assert!(left.info.primary && !right.info.primary);
+        for (i, a) in monitors.iter().enumerate() {
+            for b in &monitors[i + 1..] {
+                assert!(
+                    !overlaps(a.info.bounds, b.info.bounds),
+                    "{} overlaps {}",
+                    a.info.id,
+                    b.info.id
+                );
+            }
+        }
+        assert_eq!(monitor_union(&monitors).unwrap(), logical(0, 0, 6048, 2821));
+        assert_eq!(logical_union(&monitors).unwrap(), logical(0, 0, 5040, 2500));
+    }
+
+    #[test]
+    fn fractional_scaled_neighbours_do_not_overlap_by_a_pixel() {
+        let monitors = place_monitors(vec![
+            MonitorFact {
+                name: "left".into(),
+                logical: Rect {
+                    x: 0,
+                    y: 0,
+                    width: 1371,
+                    height: 771,
+                },
+                native: (1920, 1080),
+                scale: 1.4,
+            },
+            MonitorFact {
+                name: "right".into(),
+                logical: Rect {
+                    x: 1371,
+                    y: 0,
+                    width: 1371,
+                    height: 771,
+                },
+                native: (1920, 1080),
+                scale: 1.4,
+            },
+        ])
+        .unwrap();
+        assert_eq!(monitors[0].info.bounds.width, 1920);
+        assert!(monitors[1].info.bounds.x >= 1920, "{monitors:?}");
+        assert!(!overlaps(monitors[0].info.bounds, monitors[1].info.bounds));
+    }
+
+    #[test]
+    fn spectacle_capture_is_remapped_onto_the_native_monitor_grid() {
+        let monitors = place_monitors(vec![
+            MonitorFact {
+                name: "left".into(),
+                logical: Rect {
+                    x: 0,
+                    y: 0,
+                    width: 4,
+                    height: 2,
+                },
+                native: (4, 2),
+                scale: 1.0,
+            },
+            MonitorFact {
+                name: "right".into(),
+                logical: Rect {
+                    x: 4,
+                    y: 0,
+                    width: 2,
+                    height: 2,
+                },
+                native: (3, 3),
+                scale: 1.5,
+            },
+        ])
+        .unwrap();
+        let mut spectacled = RgbaImage::from_pixel(12, 4, image::Rgba([200, 200, 200, 255]));
+        for y in 0..4 {
+            for x in 0..12 {
+                let color = if x < 8 {
+                    [10, 20, 30, 255]
+                } else {
+                    [40, 50, 60, 255]
+                };
+                spectacled.put_pixel(x, y, image::Rgba(color));
+            }
+        }
+        let bounds = monitor_union(&monitors).unwrap();
+        let mapped = map_spectacle_frame(&spectacled, &monitors, bounds).unwrap();
+        assert_eq!(mapped.dimensions(), (9, 3));
+        assert_eq!(mapped.get_pixel(0, 0), &image::Rgba([10, 20, 30, 255]));
+        assert_eq!(mapped.get_pixel(3, 1), &image::Rgba([10, 20, 30, 255]));
+        assert_eq!(mapped.get_pixel(4, 0), &image::Rgba([0, 0, 0, 255]));
+        assert_eq!(mapped.get_pixel(0, 2), &image::Rgba([0, 0, 0, 255]));
+        assert_eq!(mapped.get_pixel(6, 0), &image::Rgba([40, 50, 60, 255]));
+        assert_eq!(mapped.get_pixel(8, 2), &image::Rgba([40, 50, 60, 255]));
+    }
+
+    #[test]
+    fn composing_monitors_fills_gaps_black_and_places_each_native_image() {
+        let monitors = place_monitors(vec![
+            MonitorFact {
+                name: "left".into(),
+                logical: Rect {
+                    x: 0,
+                    y: 0,
+                    width: 4,
+                    height: 2,
+                },
+                native: (4, 2),
+                scale: 1.0,
+            },
+            MonitorFact {
+                name: "right".into(),
+                logical: Rect {
+                    x: 4,
+                    y: 0,
+                    width: 2,
+                    height: 2,
+                },
+                native: (3, 3),
+                scale: 1.5,
+            },
+        ])
+        .unwrap();
+        let left = RgbaImage::from_pixel(4, 2, image::Rgba([10, 20, 30, 255]));
+        let right = RgbaImage::from_pixel(3, 3, image::Rgba([40, 50, 60, 255]));
+        assert_eq!(monitors[0].info.bounds.width, 4);
+        assert_eq!(monitors[1].info.bounds.x, 6);
+        let mut canvas = blank_canvas(Rect {
+            x: 0,
+            y: 0,
+            width: 9,
+            height: 3,
+        })
+        .unwrap();
+        copy_monitor(
+            &mut canvas,
+            Rect {
+                x: 0,
+                y: 0,
+                width: 9,
+                height: 3,
+            },
+            &left,
+            monitors[0].info.bounds,
+        );
+        copy_monitor(
+            &mut canvas,
+            Rect {
+                x: 0,
+                y: 0,
+                width: 9,
+                height: 3,
+            },
+            &right,
+            monitors[1].info.bounds,
+        );
+        assert_eq!(canvas.get_pixel(0, 0), &image::Rgba([10, 20, 30, 255]));
+        assert_eq!(canvas.get_pixel(4, 0), &image::Rgba([0, 0, 0, 255]));
+        assert_eq!(canvas.get_pixel(6, 0), &image::Rgba([40, 50, 60, 255]));
+        assert_eq!(canvas.get_pixel(8, 2), &image::Rgba([40, 50, 60, 255]));
+    }
+
+    #[test]
+    fn spectacle_rejects_invalid_bounds_before_spawning_a_capture() {
+        let monitors = vec![WaylandMonitor {
+            info: MonitorInfo {
+                id: "wayland".into(),
+                bounds: Rect {
+                    x: 0,
+                    y: 0,
+                    width: 4,
+                    height: 4,
+                },
+                scale_factor: 1.0,
+                primary: true,
+            },
+            logical: Rect {
+                x: 0,
+                y: 0,
+                width: 4,
+                height: 4,
+            },
+        }];
+        let invalid = capture_spectacle_region(
+            &monitors,
+            Rect {
+                x: 0,
+                y: 0,
+                width: 0,
+                height: 4,
+            },
+        )
+        .unwrap_err();
+        assert!(matches!(invalid, DesktopError::InvalidInput(_)));
+        let outside = capture_spectacle_region(
+            &monitors,
+            Rect {
+                x: 10,
+                y: 10,
+                width: 4,
+                height: 4,
+            },
+        )
+        .unwrap_err();
+        assert!(matches!(outside, DesktopError::Backend(_)));
+    }
+
+    #[test]
+    fn initial_probe_frame_is_served_once_and_cropped_when_needed() {
+        let cache = Mutex::new(Some(RgbaImage::from_pixel(
+            4,
+            4,
+            image::Rgba([1, 2, 3, 255]),
+        )));
+        let cropped = take_initial(
+            &cache,
+            Rect {
+                x: 1,
+                y: 1,
+                width: 2,
+                height: 2,
+            },
+        )
+        .unwrap();
+        assert_eq!(cropped.dimensions(), (2, 2));
+        assert!(
+            take_initial(
+                &cache,
+                Rect {
+                    x: 0,
+                    y: 0,
+                    width: 4,
+                    height: 4
+                }
+            )
+            .is_none()
+        );
+    }
+
+    #[test]
+    fn only_availability_failures_trigger_runtime_fallback() {
+        assert!(kwin_error_is_unavailable(&DesktopError::Unavailable(
+            "KWin unavailable".into()
+        )));
+        for error in [
+            DesktopError::Backend("geometry changed".into()),
+            DesktopError::InvalidInput("bounds".into()),
+            DesktopError::StaleObservation(1),
+            DesktopError::Cancelled,
+        ] {
+            assert!(!kwin_error_is_unavailable(&error), "{error:?}");
+        }
+        let empty = Rect {
+            x: 0,
+            y: 0,
+            width: 0,
+            height: 1,
+        };
+        assert!(sum_rects(std::iter::once(&empty), "test").is_err());
     }
 
     #[test]

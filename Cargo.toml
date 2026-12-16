@@ -10,7 +10,12 @@ license = "MIT OR Apache-2.0"
 
 [features]
 default = []
-wayland = ["dep:zbus"]
+wayland = [
+    "dep:libc",
+    "dep:wayland-client",
+    "dep:wayland-protocols",
+    "dep:zbus",
+]
 
 [dependencies]
 base64 = "0.22"
@@ -35,10 +40,13 @@ tracing-subscriber = { version = "0.3", features = ["fmt", "env-filter"] }
 url = "2"
 uuid = { version = "1", features = ["v4", "serde"] }
 xxhash-rust = { version = "0.8", features = ["xxh3"] }
-zbus = { version = "6.6", optional = true, default-features = false, features = ["tokio"] }
 
 [target.'cfg(target_os = "linux")'.dependencies]
+libc = { version = "0.2", optional = true }
+wayland-client = { version = "0.31", optional = true }
+wayland-protocols = { version = "0.32", optional = true, features = ["client", "unstable", "staging"] }
 x11rb = { version = "0.13.2", default-features = false, features = ["randr", "render", "shape", "xfixes", "xinput", "xtest", "xkb", "composite", "shm", "image"] }
+zbus = { version = "6.6", optional = true, default-features = false, features = ["tokio"] }
 
 [target.'cfg(any(target_os = "windows", target_os = "macos"))'.dependencies]
 cpal = "0.18.2"

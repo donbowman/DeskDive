@@ -288,6 +288,7 @@ fn doctor_with(home: &std::path::Path, env: &[(&str, &str)], extra: &[&str]) -> 
         .env_remove("XDG_SESSION_TYPE")
         .env_remove("XDG_CURRENT_DESKTOP")
         .env_remove("XDG_DATA_HOME")
+        .env("XDG_DATA_DIRS", home.join("data-dirs"))
         .env_remove("DBUS_SESSION_BUS_ADDRESS")
         .env_remove("DESKTOP_SESSION")
         .env_remove("KDE_FULL_SESSION")
@@ -516,6 +517,88 @@ fn kde_wayland_doctor_asks_for_spectacle_instead_of_grim() {
     assert!(
         detail.contains("spectacle") && !detail.contains("grim"),
         "{detail}"
+    );
+    let entry = check(&report, "KWin desktop entry");
+    assert_eq!(entry["ok"], false);
+    assert_eq!(entry["fix"], "deskdive register");
+    // Diagnostics are read-only and never create or update the desktop entry.
+    assert!(
+        !home
+            .path()
+            .join(".local/share/applications/deskdive.desktop")
+            .exists()
+    );
+}
+
+#[cfg(all(target_os = "linux", feature = "wayland"))]
+#[test]
+fn register_command_writes_merges_and_requires_overwrite() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let home = tempfile::tempdir().unwrap();
+    let bin = tempfile::tempdir().unwrap();
+    let kbuild = bin.path().join("kbuildsycoca6");
+    std::fs::write(&kbuild, "#!/bin/sh\nexit 0\n").unwrap();
+    std::fs::set_permissions(&kbuild, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let data = home.path().join("data");
+    let run = |args: &[&str]| {
+        Command::new(BIN)
+            .args(args)
+            .env("HOME", home.path())
+            .env("XDG_DATA_HOME", &data)
+            .env("PATH", bin.path())
+            .env_remove("DISPLAY")
+            .env_remove("WAYLAND_DISPLAY")
+            .env_remove("DESKDIVE_SESSION")
+            .output()
+            .unwrap()
+    };
+    let entry = data.join("applications/deskdive.desktop");
+    let exe = std::fs::canonicalize(BIN).unwrap();
+    let quoted = format!("\"{}\"", exe.display());
+
+    let first = run(&["register"]);
+    assert!(first.status.success(), "{first:?}");
+    let content = std::fs::read_to_string(&entry).unwrap();
+    assert!(content.contains("Type=Application\n"), "{content}");
+    assert!(content.contains("Name=DeskDive\n"), "{content}");
+    assert!(content.contains("NoDisplay=true\n"), "{content}");
+    assert!(content.contains(&format!("Exec={quoted}\n")), "{content}");
+    assert!(
+        content.contains("X-KDE-DBUS-Restricted-Interfaces=org.kde.KWin.ScreenShot2\n"),
+        "{content}"
+    );
+
+    // Existing entries are protected unless the user explicitly overwrites them.
+    let refused = run(&["register"]);
+    assert!(!refused.status.success());
+    let stderr = String::from_utf8_lossy(&refused.stderr);
+    assert!(stderr.contains("--overwrite"), "{stderr}");
+    assert_eq!(std::fs::read_to_string(&entry).unwrap(), content);
+
+    // Updating preserves user keys, a matching Exec and other KDE interfaces.
+    let existing = format!(
+        "[Desktop Entry]\nType=Application\nName=Custom DeskDive\nIcon=custom\nExec={quoted} --profile work\nX-KDE-DBUS-Restricted-Interfaces=org.kde.kwin.Screenshot\nX-KDE-Wayland-Interfaces=org_kde_kwin_fake_input\n"
+    );
+    std::fs::write(&entry, &existing).unwrap();
+    let updated = run(&["register", "--overwrite"]);
+    assert!(updated.status.success(), "{updated:?}");
+    let content = std::fs::read_to_string(&entry).unwrap();
+    assert!(content.contains("Name=Custom DeskDive\n"), "{content}");
+    assert!(content.contains("Icon=custom\n"), "{content}");
+    assert!(
+        content.contains(&format!("Exec={quoted} --profile work\n")),
+        "{content}"
+    );
+    assert!(
+        content.contains(
+            "X-KDE-DBUS-Restricted-Interfaces=org.kde.kwin.Screenshot,org.kde.KWin.ScreenShot2\n"
+        ),
+        "{content}"
+    );
+    assert!(
+        content.contains("X-KDE-Wayland-Interfaces=org_kde_kwin_fake_input\n"),
+        "{content}"
     );
 }
 

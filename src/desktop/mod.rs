@@ -12,6 +12,8 @@ use tokio_util::sync::CancellationToken;
 mod driver;
 pub mod fake;
 mod geometry;
+#[cfg(all(target_os = "linux", feature = "wayland"))]
+pub mod kwin;
 #[cfg(target_os = "macos")]
 pub(crate) mod macos;
 #[cfg(all(target_os = "linux", feature = "wayland"))]
