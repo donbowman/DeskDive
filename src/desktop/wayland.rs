@@ -32,9 +32,6 @@ pub struct WaylandDesktop {
     core: Arc<DesktopCore>,
     monitors: Arc<Mutex<Vec<WaylandMonitor>>>,
     capture: Arc<Mutex<CaptureTool>>,
-    /// The startup probe frame, kept until the first capture so initialization
-    /// does not pay for every monitor twice.
-    initial: Arc<Mutex<Option<RgbaImage>>>,
 }
 
 pub fn connect() -> Result<Arc<dyn DesktopBackend>, DesktopError> {
@@ -54,11 +51,27 @@ impl CaptureTool {
     /// ScreenShot2 D-Bus interface directly (falling back to Spectacle).
     /// Everything else uses grim, the wlroots screencopy client.
     pub fn detect() -> Self {
-        Self::from_session(
+        Self::detect_from(
             std::env::var("XDG_CURRENT_DESKTOP").ok().as_deref(),
             std::env::var("DESKTOP_SESSION").ok().as_deref(),
             std::env::var("KDE_FULL_SESSION").ok().as_deref(),
+            std::env::var("HYPRLAND_INSTANCE_SIGNATURE").ok().as_deref(),
+            std::env::var("SWAYSOCK").ok().as_deref(),
         )
+    }
+
+    fn detect_from(
+        current_desktop: Option<&str>,
+        desktop_session: Option<&str>,
+        kde_full_session: Option<&str>,
+        hyprland: Option<&str>,
+        sway: Option<&str>,
+    ) -> Self {
+        let active = |value: Option<&str>| value.is_some_and(|value| !value.trim().is_empty());
+        if active(hyprland) || active(sway) {
+            return Self::Grim;
+        }
+        Self::from_session(current_desktop, desktop_session, kde_full_session)
     }
 
     fn from_session(
@@ -417,7 +430,63 @@ fn kwin_not_authorized(error: &zbus::Error) -> bool {
     matches!(error, zbus::Error::MethodError(name, _, _) if name.as_str() == KWIN_NO_AUTHORIZED)
 }
 
-fn kwin_dbus_error(error: zbus::Error) -> String {
+/// D-Bus error names that mean the compositor service or bus is unavailable.
+/// KWin's own errors (InvalidScreen, InvalidArgument, Cancelled) are protocol
+/// failures for a live compositor and must not downgrade the capture backend.
+fn kwin_dbus_unavailable_name(name: &str) -> bool {
+    matches!(
+        name,
+        "org.freedesktop.DBus.Error.ServiceUnknown"
+            | "org.freedesktop.DBus.Error.NameHasNoOwner"
+            | "org.freedesktop.DBus.Error.NoReply"
+            | "org.freedesktop.DBus.Error.Timeout"
+            | "org.freedesktop.DBus.Error.TimedOut"
+            | "org.freedesktop.DBus.Error.Disconnected"
+            | "org.freedesktop.DBus.Error.NoServer"
+            | "org.freedesktop.DBus.Error.IOError"
+            | "org.freedesktop.DBus.Error.UnknownObject"
+            | "org.freedesktop.DBus.Error.UnknownInterface"
+            | "org.freedesktop.DBus.Error.UnknownMethod"
+            | "org.freedesktop.DBus.Error.AccessDenied"
+    )
+}
+
+fn kwin_dbus_unavailable(error: &zbus::Error) -> bool {
+    match error {
+        zbus::Error::FDO(error) => matches!(
+            error.as_ref(),
+            zbus::fdo::Error::ServiceUnknown(_)
+                | zbus::fdo::Error::NameHasNoOwner(_)
+                | zbus::fdo::Error::NoReply(_)
+                | zbus::fdo::Error::Timeout(_)
+                | zbus::fdo::Error::TimedOut(_)
+                | zbus::fdo::Error::Disconnected(_)
+                | zbus::fdo::Error::NoServer(_)
+                | zbus::fdo::Error::IOError(_)
+                | zbus::fdo::Error::UnknownObject(_)
+                | zbus::fdo::Error::UnknownInterface(_)
+                | zbus::fdo::Error::UnknownMethod(_)
+                | zbus::fdo::Error::AccessDenied(_)
+        ),
+        zbus::Error::MethodError(name, _, _) => kwin_dbus_unavailable_name(name.as_str()),
+        zbus::Error::InputOutput(_) => true,
+        _ => false,
+    }
+}
+
+fn kwin_call_error(error: zbus::Error) -> KWinCallError {
+    if kwin_not_authorized(&error) {
+        return KWinCallError::NotAuthorized(error);
+    }
+    let message = format!("KWin ScreenShot2 failed: {}", kwin_dbus_error(&error));
+    if kwin_dbus_unavailable(&error) {
+        KWinCallError::Failed(DesktopError::Unavailable(message))
+    } else {
+        KWinCallError::Failed(DesktopError::Backend(message))
+    }
+}
+
+fn kwin_dbus_error(error: &zbus::Error) -> String {
     match error {
         zbus::Error::MethodError(name, message, _) => match message {
             Some(message) if !message.is_empty() => format!("{name}: {message}"),
@@ -434,7 +503,7 @@ fn kwin_timeout() -> DesktopError {
     ))
 }
 
-fn kwin_unauthorized_error(error: zbus::Error) -> DesktopError {
+fn kwin_unauthorized_error(error: &zbus::Error) -> DesktopError {
     DesktopError::Unavailable(format!(
         "KWin ScreenShot2 did not authorize DeskDive ({}); run \
          `deskdive register` to install ~/.local/share/applications/deskdive.desktop \
@@ -443,6 +512,7 @@ fn kwin_unauthorized_error(error: zbus::Error) -> DesktopError {
     ))
 }
 
+#[derive(Debug)]
 enum KWinCallError {
     NotAuthorized(zbus::Error),
     Failed(DesktopError),
@@ -474,16 +544,7 @@ async fn kwin_call_once(
             &body,
         )
         .await
-        .map_err(|error| {
-            if kwin_not_authorized(&error) {
-                KWinCallError::NotAuthorized(error)
-            } else {
-                KWinCallError::Failed(DesktopError::Unavailable(format!(
-                    "KWin ScreenShot2 failed: {}",
-                    kwin_dbus_error(error)
-                )))
-            }
-        })?;
+        .map_err(kwin_call_error)?;
     drop(write_stream);
     let results: HashMap<String, OwnedVariant> = reply.body().deserialize().map_err(|e| {
         KWinCallError::Failed(DesktopError::Backend(format!(
@@ -554,7 +615,7 @@ fn kwin_capture_screens(
                         let (stream, meta) = match call {
                             Ok(Ok(reply)) => reply,
                             Ok(Err(KWinCallError::NotAuthorized(error))) => {
-                                return Err(kwin_unauthorized_error(error));
+                                return Err(kwin_unauthorized_error(&error));
                             }
                             Ok(Err(KWinCallError::Failed(error))) => return Err(error),
                             Err(_) => return Err(kwin_timeout()),
@@ -878,13 +939,11 @@ fn fallback_monitors_from_outputs(
     )
 }
 
-fn init_kwin_monitors(
-    outputs: &[LogicalOutput],
-) -> Result<(Vec<WaylandMonitor>, RgbaImage), DesktopError> {
+fn init_kwin_monitors(outputs: &[LogicalOutput]) -> Result<Vec<WaylandMonitor>, DesktopError> {
     let deadline = Instant::now() + KWIN_TIMEOUT;
     let names: Vec<String> = outputs.iter().map(|output| output.name.clone()).collect();
     let captures = kwin_capture_screens(&names, deadline)?;
-    let mut by_name: HashMap<String, KWinCapture> = captures.into_iter().collect();
+    let by_name: HashMap<String, KWinCapture> = captures.into_iter().collect();
     let mut facts = Vec::with_capacity(outputs.len());
     for output in outputs {
         let captured = by_name.get(&output.name).ok_or_else(|| {
@@ -901,18 +960,7 @@ fn init_kwin_monitors(
         });
     }
     let monitors = place_monitors(facts)?;
-    let bounds = monitor_union(&monitors)?;
-    let mut first = blank_canvas(bounds)?;
-    for monitor in &monitors {
-        let captured = by_name.remove(&monitor.info.id).ok_or_else(|| {
-            DesktopError::Backend(format!(
-                "KWin ScreenShot2 did not return screen {}",
-                monitor.info.id
-            ))
-        })?;
-        copy_monitor(&mut first, bounds, &captured.image, monitor.info.bounds);
-    }
-    Ok((monitors, first))
+    Ok(monitors)
 }
 
 fn copy_monitor(canvas: &mut RgbaImage, bounds: Rect, source: &RgbaImage, monitor: Rect) {
@@ -1108,27 +1156,6 @@ fn map_spectacle_frame(
     Ok(canvas)
 }
 
-fn take_initial(cache: &Mutex<Option<RgbaImage>>, bounds: Rect) -> Option<RgbaImage> {
-    if bounds.width == 0 || bounds.height == 0 || bounds.x < 0 || bounds.y < 0 {
-        return None;
-    }
-    let mut cache = cache.lock().unwrap();
-    let image = cache.as_ref()?;
-    let left = u32::try_from(bounds.x).ok()?;
-    let top = u32::try_from(bounds.y).ok()?;
-    let right = left.checked_add(bounds.width)?;
-    let bottom = top.checked_add(bounds.height)?;
-    if right > image.width() || bottom > image.height() {
-        return None;
-    }
-    let image = cache.take()?;
-    if left == 0 && top == 0 && bounds.width == image.width() && bounds.height == image.height() {
-        Some(image)
-    } else {
-        Some(image::imageops::crop_imm(&image, left, top, bounds.width, bounds.height).to_image())
-    }
-}
-
 fn unavailable() -> DesktopError {
     DesktopError::Unavailable("Wayland input".into())
 }
@@ -1143,8 +1170,8 @@ impl WaylandDesktop {
         if detected == CaptureTool::KWin {
             return Self::new_kwin();
         }
-        let first = frame(CaptureTool::Grim)?;
-        let bounds = extent(&first);
+        let probe = frame(CaptureTool::Grim)?;
+        let bounds = extent(&probe);
         let monitor = WaylandMonitor {
             info: MonitorInfo {
                 id: "wayland".into(),
@@ -1158,20 +1185,19 @@ impl WaylandDesktop {
             core: Arc::default(),
             monitors: Arc::new(Mutex::new(vec![monitor])),
             capture: Arc::new(Mutex::new(CaptureTool::Grim)),
-            initial: Arc::new(Mutex::new(Some(first))),
         })
     }
 
     fn new_kwin() -> Result<Self, DesktopError> {
         let outputs = match kwin::logical_outputs() {
             Ok(outputs) => outputs,
-            Err(discovery) => {
-                let first = spectacle_frame().map_err(|fallback| {
+            Err(discovery) if kwin_error_is_unavailable(&discovery) => {
+                let probe = spectacle_frame().map_err(|fallback| {
                     DesktopError::Unavailable(format!(
                         "{discovery}; spectacle fallback also failed: {fallback}"
                     ))
                 })?;
-                let bounds = extent(&first);
+                let bounds = extent(&probe);
                 tracing::warn!(
                     "KWin output discovery failed ({discovery}); using spectacle fallback"
                 );
@@ -1188,21 +1214,20 @@ impl WaylandDesktop {
                     core: Arc::default(),
                     monitors: Arc::new(Mutex::new(vec![monitor])),
                     capture: Arc::new(Mutex::new(CaptureTool::Spectacle)),
-                    initial: Arc::new(Mutex::new(Some(first))),
                 });
             }
+            Err(discovery) => return Err(discovery),
         };
         match init_kwin_monitors(&outputs) {
-            Ok((monitors, first)) => Ok(Self {
+            Ok(monitors) => Ok(Self {
                 core: Arc::default(),
                 monitors: Arc::new(Mutex::new(monitors)),
                 capture: Arc::new(Mutex::new(CaptureTool::KWin)),
-                initial: Arc::new(Mutex::new(Some(first))),
             }),
-            Err(primary) => {
+            Err(primary) if kwin_error_is_unavailable(&primary) => {
                 let monitors = fallback_monitors_from_outputs(&outputs)?;
                 let bounds = monitor_union(&monitors)?;
-                let first = capture_spectacle_region(&monitors, bounds).map_err(|fallback| {
+                capture_spectacle_region(&monitors, bounds).map_err(|fallback| {
                     DesktopError::Unavailable(format!(
                         "{primary}; spectacle fallback also failed: {fallback}"
                     ))
@@ -1214,9 +1239,9 @@ impl WaylandDesktop {
                     core: Arc::default(),
                     monitors: Arc::new(Mutex::new(monitors)),
                     capture: Arc::new(Mutex::new(CaptureTool::Spectacle)),
-                    initial: Arc::new(Mutex::new(Some(first))),
                 })
             }
+            Err(primary) => Err(primary),
         }
     }
 }
@@ -1240,9 +1265,6 @@ impl Driver for WaylandDesktop {
             .collect())
     }
     fn capture(&self, bounds: Rect) -> Result<RgbaImage, DesktopError> {
-        if let Some(image) = take_initial(&self.initial, bounds) {
-            return Ok(image);
-        }
         let tool = *self.capture.lock().unwrap();
         match tool {
             CaptureTool::Grim => {
@@ -1343,7 +1365,6 @@ mod tests {
                 logical: bounds,
             }])),
             capture: Arc::new(Mutex::new(CaptureTool::Grim)),
-            initial: Arc::new(Mutex::new(None)),
         }
     }
 
@@ -1905,37 +1926,102 @@ mod tests {
     }
 
     #[test]
-    fn initial_probe_frame_is_served_once_and_cropped_when_needed() {
-        let cache = Mutex::new(Some(RgbaImage::from_pixel(
-            4,
-            4,
-            image::Rgba([1, 2, 3, 255]),
-        )));
-        let cropped = take_initial(
-            &cache,
-            Rect {
-                x: 1,
-                y: 1,
-                width: 2,
-                height: 2,
-            },
-        )
-        .unwrap();
-        assert_eq!(cropped.dimensions(), (2, 2));
-        assert!(
-            take_initial(
-                &cache,
-                Rect {
-                    x: 0,
-                    y: 0,
-                    width: 4,
-                    height: 4
-                }
-            )
-            .is_none()
+    fn nested_compositor_markers_take_priority_over_inherited_kde_vars() {
+        use CaptureTool::{Grim, KWin};
+        assert_eq!(
+            CaptureTool::detect_from(
+                Some("KDE"),
+                Some("plasma"),
+                Some("true"),
+                Some("hyprland-token"),
+                None,
+            ),
+            Grim
+        );
+        assert_eq!(
+            CaptureTool::detect_from(
+                Some("KDE"),
+                Some("plasma"),
+                Some("true"),
+                None,
+                Some("/run/user/1000/sway.sock"),
+            ),
+            Grim
+        );
+        assert_eq!(
+            CaptureTool::detect_from(Some("KDE"), None, None, None, Some(" ")),
+            KWin
         );
     }
 
+    #[test]
+    fn kwin_dbus_errors_distinguish_availability_from_screen_errors() {
+        use zbus::fdo::Error as Fdo;
+        let unavailable = [
+            Fdo::ServiceUnknown("no service".into()),
+            Fdo::NameHasNoOwner("no owner".into()),
+            Fdo::NoReply("no reply".into()),
+            Fdo::Timeout("timeout".into()),
+            Fdo::TimedOut("timed out".into()),
+            Fdo::Disconnected("disconnected".into()),
+            Fdo::NoServer("no server".into()),
+            Fdo::IOError("io".into()),
+            Fdo::UnknownObject("unknown object".into()),
+            Fdo::UnknownInterface("unknown interface".into()),
+            Fdo::UnknownMethod("unknown method".into()),
+            Fdo::AccessDenied("access denied".into()),
+        ];
+        for error in unavailable {
+            let outcome = kwin_call_error(zbus::Error::FDO(Box::new(error)));
+            assert!(
+                matches!(outcome, KWinCallError::Failed(DesktopError::Unavailable(_))),
+                "{outcome:?}"
+            );
+        }
+        for name in [
+            "org.kde.KWin.ScreenShot2.Error.InvalidScreen",
+            "org.kde.KWin.ScreenShot2.Error.InvalidArgument",
+            "org.kde.KWin.ScreenShot2.Error.Cancelled",
+            "org.kde.KWin.ScreenShot2.Error.NoAuthorized",
+        ] {
+            assert!(
+                !kwin_dbus_unavailable_name(name),
+                "{name} must not be classified as service unavailability"
+            );
+        }
+        for name in [
+            "org.freedesktop.DBus.Error.ServiceUnknown",
+            "org.freedesktop.DBus.Error.NameHasNoOwner",
+            "org.freedesktop.DBus.Error.UnknownObject",
+            "org.freedesktop.DBus.Error.UnknownInterface",
+            "org.freedesktop.DBus.Error.UnknownMethod",
+            "org.freedesktop.DBus.Error.AccessDenied",
+        ] {
+            assert!(kwin_dbus_unavailable_name(name), "{name}");
+        }
+        let io = kwin_call_error(zbus::Error::InputOutput(std::sync::Arc::new(
+            std::io::Error::other("bus io"),
+        )));
+        assert!(
+            matches!(io, KWinCallError::Failed(DesktopError::Unavailable(_))),
+            "{io:?}"
+        );
+        let invalid_args = kwin_call_error(zbus::Error::FDO(Box::new(Fdo::InvalidArgs(
+            "bad screen".into(),
+        ))));
+        assert!(
+            matches!(
+                invalid_args,
+                KWinCallError::Failed(DesktopError::Backend(_))
+            ),
+            "{invalid_args:?}"
+        );
+        let protocol = kwin_call_error(zbus::Error::IncorrectType);
+        assert!(
+            matches!(protocol, KWinCallError::Failed(DesktopError::Backend(_))),
+            "{protocol:?}"
+        );
+    }
     #[test]
     fn only_availability_failures_trigger_runtime_fallback() {
         assert!(kwin_error_is_unavailable(&DesktopError::Unavailable(

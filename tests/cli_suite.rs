@@ -292,6 +292,9 @@ fn doctor_with(home: &std::path::Path, env: &[(&str, &str)], extra: &[&str]) -> 
         .env_remove("DBUS_SESSION_BUS_ADDRESS")
         .env_remove("DESKTOP_SESSION")
         .env_remove("KDE_FULL_SESSION")
+        .env_remove("HYPRLAND_INSTANCE_SIGNATURE")
+        .env_remove("SWAYSOCK")
+        .env_remove("WAYLAND_SOCKET")
         .env_remove("GEMINI_API_KEY")
         .env_remove("DEEPSEEK_API_KEY");
     for (key, value) in env {
@@ -764,7 +767,10 @@ fn a_wayland_backend_that_cannot_start_only_stops_mcp_when_it_was_asked_for() {
             .env_remove("XDG_DATA_HOME")
             .env_remove("DBUS_SESSION_BUS_ADDRESS")
             .env_remove("DESKTOP_SESSION")
-            .env_remove("KDE_FULL_SESSION");
+            .env_remove("KDE_FULL_SESSION")
+            .env_remove("HYPRLAND_INSTANCE_SIGNATURE")
+            .env_remove("SWAYSOCK")
+            .env_remove("WAYLAND_SOCKET");
         command
     };
     // Detected: carries on with conversation and tool discovery.

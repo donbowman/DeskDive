@@ -6,13 +6,13 @@
 //! effect, and updates preserve unrelated keys, comments and symlinks.
 
 use std::collections::BTreeMap;
+use std::ffi::OsStr;
 use std::os::fd::AsRawFd;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use wayland_client::{
     Connection, Dispatch, EventQueue, Proxy, QueueHandle, WEnum, delegate_noop,
-    globals::{GlobalListContents, registry_queue_init},
     protocol::{wl_callback, wl_output, wl_registry},
 };
 use wayland_protocols::xdg::xdg_output::zv1::client::{zxdg_output_manager_v1, zxdg_output_v1};
@@ -89,9 +89,11 @@ fn desktop_entry_paths_from(data_home: &Path, data_dirs: Option<&str>) -> Vec<Pa
         if dir.is_empty() {
             continue;
         }
-        let path = PathBuf::from(dir)
-            .join("applications")
-            .join(KWIN_DESKTOP_FILE);
+        let base = PathBuf::from(dir);
+        if !base.is_absolute() {
+            continue;
+        }
+        let path = base.join("applications").join(KWIN_DESKTOP_FILE);
         if !paths.contains(&path) {
             paths.push(path);
         }
@@ -99,29 +101,37 @@ fn desktop_entry_paths_from(data_home: &Path, data_dirs: Option<&str>) -> Vec<Pa
     paths
 }
 
+fn resolve_data_home(
+    xdg_data_home: Option<&OsStr>,
+    home: Option<&OsStr>,
+) -> Result<PathBuf, DesktopError> {
+    if let Some(dir) = xdg_data_home
+        .filter(|value| !value.is_empty())
+        .map(PathBuf::from)
+        .filter(|path| path.is_absolute())
+    {
+        return Ok(dir);
+    }
+    let home = home
+        .filter(|value| !value.is_empty())
+        .ok_or_else(|| unavailable("HOME is unset; cannot locate desktop entries"))?;
+    Ok(PathBuf::from(home).join(".local/share"))
+}
+
+fn env_data_home() -> Result<PathBuf, DesktopError> {
+    let xdg = std::env::var_os("XDG_DATA_HOME");
+    let home = std::env::var_os("HOME");
+    resolve_data_home(xdg.as_deref(), home.as_deref())
+}
+
 pub fn desktop_entry_path() -> Result<PathBuf, DesktopError> {
-    let data_home = match std::env::var_os("XDG_DATA_HOME").filter(|value| !value.is_empty()) {
-        Some(dir) => PathBuf::from(dir),
-        None => {
-            let home = std::env::var_os("HOME")
-                .filter(|value| !value.is_empty())
-                .ok_or_else(|| unavailable("HOME is unset; cannot locate desktop entries"))?;
-            PathBuf::from(home).join(".local/share")
-        }
-    };
-    Ok(data_home.join("applications").join(KWIN_DESKTOP_FILE))
+    Ok(env_data_home()?
+        .join("applications")
+        .join(KWIN_DESKTOP_FILE))
 }
 
 fn desktop_entry_paths() -> Result<Vec<PathBuf>, DesktopError> {
-    let data_home = match std::env::var_os("XDG_DATA_HOME").filter(|value| !value.is_empty()) {
-        Some(dir) => PathBuf::from(dir),
-        None => {
-            let home = std::env::var_os("HOME")
-                .filter(|value| !value.is_empty())
-                .ok_or_else(|| unavailable("HOME is unset; cannot locate desktop entries"))?;
-            PathBuf::from(home).join(".local/share")
-        }
-    };
+    let data_home = env_data_home()?;
     let data_dirs = std::env::var("XDG_DATA_DIRS").ok();
     Ok(desktop_entry_paths_from(&data_home, data_dirs.as_deref()))
 }
@@ -204,12 +214,46 @@ fn first_exec_token(raw: &str) -> Option<String> {
     (!token.is_empty()).then_some(token)
 }
 
-fn exec_matches(raw: &str, exe: &Path) -> bool {
+fn resolve_exec_token(token: &str, path_env: Option<&OsStr>) -> Option<PathBuf> {
+    let token_path = Path::new(token);
+    if token.contains('/') || token_path.is_absolute() {
+        return std::fs::canonicalize(token_path).ok();
+    }
+    let path_env = path_env?;
+    for dir in std::env::split_paths(path_env) {
+        if dir.as_os_str().is_empty() {
+            continue;
+        }
+        if let Ok(path) = std::fs::canonicalize(dir.join(token))
+            && path.is_file()
+            && std::fs::metadata(&path).is_ok_and(|metadata| {
+                use std::os::unix::fs::PermissionsExt;
+                metadata.permissions().mode() & 0o111 != 0
+            })
+        {
+            return Some(path);
+        }
+    }
+    None
+}
+
+fn exec_matches_in(raw: &str, exe: &Path, path_env: Option<&OsStr>) -> bool {
     let Some(token) = first_exec_token(raw) else {
         return false;
     };
-    let token = Path::new(&token);
-    token == exe || std::fs::canonicalize(token).is_ok_and(|path| path == exe)
+    let token_path = Path::new(&token);
+    if token_path == exe {
+        return true;
+    }
+    let Some(resolved) = resolve_exec_token(&token, path_env) else {
+        return false;
+    };
+    resolved == exe || std::fs::canonicalize(exe).is_ok_and(|canonical| resolved == canonical)
+}
+
+fn exec_matches(raw: &str, exe: &Path) -> bool {
+    let path_env = std::env::var_os("PATH");
+    exec_matches_in(raw, exe, path_env.as_deref())
 }
 
 fn parse_desktop_entry_section(content: &str) -> Option<BTreeMap<String, String>> {
@@ -242,8 +286,19 @@ fn merge_desktop_entry(
     exe: &Path,
     requirements: &[(&'static str, &'static str)],
 ) -> Result<String, DesktopError> {
+    let path_env = std::env::var_os("PATH");
+    merge_desktop_entry_in(existing, exe, requirements, path_env.as_deref())
+}
+
+fn merge_desktop_entry_in(
+    existing: Option<&str>,
+    exe: &Path,
+    requirements: &[(&'static str, &'static str)],
+    path_env: Option<&OsStr>,
+) -> Result<String, DesktopError> {
     let quote = desktop_exec_quote(exe)?;
     let existing_values = existing.and_then(parse_desktop_entry_section);
+    let is_new = existing.is_none();
 
     let mut fields: Vec<(&'static str, Vec<&'static str>)> = Vec::new();
     for (field, interface) in requirements {
@@ -269,17 +324,19 @@ fn merge_desktop_entry(
             .and_then(|v| v.get("Name").cloned())
             .unwrap_or_else(|| "DeskDive".into()),
     );
-    managed.insert(
-        "NoDisplay".into(),
-        existing_values
-            .as_ref()
-            .and_then(|v| v.get("NoDisplay").cloned())
-            .unwrap_or_else(|| "true".into()),
-    );
+    if is_new {
+        managed.insert("NoDisplay".into(), "true".into());
+    } else if let Some(value) = existing_values
+        .as_ref()
+        .and_then(|v| v.get("NoDisplay"))
+        .cloned()
+    {
+        managed.insert("NoDisplay".into(), value);
+    }
     let exec = existing_values
         .as_ref()
         .and_then(|v| v.get("Exec"))
-        .filter(|value| exec_matches(value, exe))
+        .filter(|value| exec_matches_in(value, exe, path_env))
         .cloned()
         .unwrap_or(quote);
     managed.insert("Exec".into(), exec);
@@ -299,9 +356,11 @@ fn merge_desktop_entry(
             "[Desktop Entry]".to_owned(),
             format!("Type={}", managed["Type"]),
             format!("Name={}", managed["Name"]),
-            format!("NoDisplay={}", managed["NoDisplay"]),
-            format!("Exec={}", managed["Exec"]),
         ];
+        if let Some(value) = managed.get("NoDisplay") {
+            lines.push(format!("NoDisplay={value}"));
+        }
+        lines.push(format!("Exec={}", managed["Exec"]));
         for (field, _) in &fields {
             lines.push(format!("{field}={}", managed[*field]));
         }
@@ -322,10 +381,11 @@ fn merge_desktop_entry(
     let mut written: BTreeMap<String, bool> = managed.keys().map(|k| (k.clone(), false)).collect();
     let append_missing = |output: &mut Vec<String>, written: &mut BTreeMap<String, bool>| {
         for key in ["Type", "Name", "NoDisplay", "Exec"] {
-            if let Some(done) = written.get_mut(key)
+            if let Some(value) = managed.get(key)
+                && let Some(done) = written.get_mut(key)
                 && !*done
             {
-                output.push(format!("{key}={}", managed[key]));
+                output.push(format!("{key}={value}"));
                 *done = true;
             }
         }
@@ -383,29 +443,70 @@ fn merge_desktop_entry(
     Ok(format!("{}\n", output.join("\n")))
 }
 
+fn resolve_write_target(path: &Path) -> Result<PathBuf, DesktopError> {
+    let mut target = path.to_path_buf();
+    for _ in 0..40 {
+        match std::fs::symlink_metadata(&target) {
+            Ok(metadata) if metadata.file_type().is_symlink() => {
+                let link = std::fs::read_link(&target).map_err(|e| preservation(&target, e))?;
+                target = if link.is_absolute() {
+                    link
+                } else {
+                    target.parent().unwrap_or_else(|| Path::new(".")).join(link)
+                };
+            }
+            Ok(_) => return Ok(target),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(target),
+            Err(error) => return Err(preservation(&target, error)),
+        }
+    }
+    Err(unavailable(format!(
+        "{}: too many symbolic links",
+        path.display()
+    )))
+}
+
 fn write_preserving_symlink(path: &Path, content: &[u8]) -> Result<(), DesktopError> {
-    if let Some(parent) = path.parent() {
+    let target = resolve_write_target(path)?;
+    if let Some(parent) = target.parent()
+        && !parent.as_os_str().is_empty()
+    {
         std::fs::create_dir_all(parent).map_err(|e| preservation(parent, e))?;
     }
-    let symlink = std::fs::symlink_metadata(path)
-        .map(|metadata| metadata.file_type().is_symlink())
-        .unwrap_or(false);
-    if symlink {
-        return std::fs::write(path, content).map_err(|e| preservation(path, e));
-    }
-    let temporary = path.with_file_name(format!(
+    let temporary = target.with_file_name(format!(
         ".{}.{}.tmp",
-        path.file_name()
+        target
+            .file_name()
             .and_then(|name| name.to_str())
             .unwrap_or(KWIN_DESKTOP_FILE),
         uuid::Uuid::new_v4()
     ));
     std::fs::write(&temporary, content)
-        .and_then(|()| std::fs::rename(&temporary, path))
+        .and_then(|()| std::fs::rename(&temporary, &target))
         .map_err(|e| {
             let _ = std::fs::remove_file(&temporary);
             preservation(path, e)
         })
+}
+
+fn read_existing_entry(path: &Path, overwrite: bool) -> Result<Option<String>, DesktopError> {
+    let exists = match std::fs::symlink_metadata(path) {
+        Ok(_) => true,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => false,
+        Err(error) => return Err(preservation(path, error)),
+    };
+    if exists && !overwrite {
+        return Err(unavailable(format!(
+            "{} already exists; pass --overwrite to update it",
+            path.display()
+        )));
+    }
+    if !exists {
+        return Ok(None);
+    }
+    std::fs::read_to_string(path)
+        .map(Some)
+        .map_err(|e| preservation(path, e))
 }
 
 fn refresh_kbuildsycoca() -> Result<(), DesktopError> {
@@ -440,17 +541,7 @@ fn refresh_kbuildsycoca() -> Result<(), DesktopError> {
 pub fn register_current(overwrite: bool) -> Result<PathBuf, DesktopError> {
     let exe = current_exe()?;
     let path = desktop_entry_path()?;
-    let existing = match std::fs::symlink_metadata(&path) {
-        Ok(_) => Some(std::fs::read_to_string(&path).map_err(|e| preservation(&path, e))?),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
-        Err(error) => return Err(preservation(&path, error)),
-    };
-    if existing.is_some() && !overwrite {
-        return Err(unavailable(format!(
-            "{} already exists; pass --overwrite to update it",
-            path.display()
-        )));
-    }
+    let existing = read_existing_entry(&path, overwrite)?;
     let requirements = requirements();
     let content = merge_desktop_entry(existing.as_deref(), &exe, &requirements)?;
     write_preserving_symlink(&path, content.as_bytes())?;
@@ -471,23 +562,23 @@ fn inspect_paths(
             fix: Some("deskdive register".into()),
         };
     };
-    let mut first_issue: Option<(PathBuf, Vec<String>)> = None;
+    let failure = |path: &Path, reasons: Vec<String>| RegistrationCheck {
+        ok: false,
+        detail: format!("{}: {}", path.display(), reasons.join("; ")),
+        fix: Some(if path == user_path {
+            "deskdive register --overwrite".into()
+        } else {
+            "deskdive register".into()
+        }),
+    };
     for path in paths {
         let existing = match std::fs::read_to_string(path) {
             Ok(content) => content,
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
-            Err(error) => {
-                if first_issue.is_none() {
-                    first_issue = Some((path.clone(), vec![error.to_string()]));
-                }
-                continue;
-            }
+            Err(error) => return failure(path, vec![error.to_string()]),
         };
         let Some(values) = parse_desktop_entry_section(&existing) else {
-            if first_issue.is_none() {
-                first_issue = Some((path.clone(), vec!["has no [Desktop Entry] section".into()]));
-            }
-            continue;
+            return failure(path, vec!["has no [Desktop Entry] section".into()]);
         };
         let mut reasons = Vec::new();
         for (field, interface) in requirements {
@@ -511,25 +602,12 @@ fn inspect_paths(
                 fix: None,
             };
         }
-        if first_issue.is_none() {
-            first_issue = Some((path.clone(), reasons));
-        }
+        return failure(path, reasons);
     }
-    match first_issue {
-        Some((path, reasons)) => RegistrationCheck {
-            ok: false,
-            detail: format!("{}: {}", path.display(), reasons.join("; ")),
-            fix: Some(if &path == user_path {
-                "deskdive register --overwrite".into()
-            } else {
-                "deskdive register".into()
-            }),
-        },
-        None => RegistrationCheck {
-            ok: false,
-            detail: format!("{} does not exist", user_path.display()),
-            fix: Some("deskdive register".into()),
-        },
+    RegistrationCheck {
+        ok: false,
+        detail: format!("{} does not exist", user_path.display()),
+        fix: Some("deskdive register".into()),
     }
 }
 
@@ -581,20 +659,43 @@ struct DiscoveryOutput {
     integer_scale: i32,
 }
 
+#[derive(Clone, Debug)]
+struct DiscoveryGlobal {
+    name: u32,
+    interface: String,
+    version: u32,
+}
+
 struct Discovery {
     outputs: Vec<DiscoveryOutput>,
+    globals: Vec<DiscoveryGlobal>,
     synced: bool,
 }
 
-impl Dispatch<wl_registry::WlRegistry, GlobalListContents> for Discovery {
+impl Dispatch<wl_registry::WlRegistry, ()> for Discovery {
     fn event(
-        _: &mut Self,
+        state: &mut Self,
         _: &wl_registry::WlRegistry,
-        _: wl_registry::Event,
-        _: &GlobalListContents,
+        event: wl_registry::Event,
+        _: &(),
         _: &Connection,
         _: &QueueHandle<Self>,
     ) {
+        match event {
+            wl_registry::Event::Global {
+                name,
+                interface,
+                version,
+            } => state.globals.push(DiscoveryGlobal {
+                name,
+                interface,
+                version,
+            }),
+            wl_registry::Event::GlobalRemove { name } => {
+                state.globals.retain(|global| global.name != name);
+            }
+            _ => {}
+        }
     }
 }
 
@@ -688,6 +789,13 @@ impl Dispatch<zxdg_output_v1::ZxdgOutputV1, ()> for Discovery {
     }
 }
 
+fn wayland_read_retryable(error: &std::io::Error) -> bool {
+    matches!(
+        error.kind(),
+        std::io::ErrorKind::WouldBlock | std::io::ErrorKind::Interrupted
+    )
+}
+
 fn roundtrip_within(
     connection: &Connection,
     queue: &mut EventQueue<Discovery>,
@@ -733,9 +841,14 @@ fn roundtrip_within(
             if ready == 0 {
                 continue;
             }
-            guard
-                .read()
-                .map_err(|e| unavailable(format!("Wayland output discovery: {e}")))?;
+            match guard.read() {
+                Ok(_) => {}
+                Err(wayland_client::backend::WaylandError::Io(error))
+                    if wayland_read_retryable(&error) => {}
+                Err(error) => {
+                    return Err(unavailable(format!("Wayland output discovery: {error}")));
+                }
+            }
         } else {
             std::thread::yield_now();
         }
@@ -745,23 +858,43 @@ fn roundtrip_within(
 fn logical_outputs_inner(deadline: Instant) -> Result<Vec<LogicalOutput>, DesktopError> {
     let connection = Connection::connect_to_env()
         .map_err(|e| unavailable(format!("Wayland connection: {e}")))?;
-    let (globals, mut queue) = registry_queue_init::<Discovery>(&connection)
-        .map_err(|e| unavailable(format!("Wayland registry: {e}")))?;
+    logical_outputs_from_connection(connection, deadline)
+}
+
+fn logical_outputs_from_connection(
+    connection: Connection,
+    deadline: Instant,
+) -> Result<Vec<LogicalOutput>, DesktopError> {
+    let mut queue = connection.new_event_queue::<Discovery>();
     let qh = queue.handle();
-    let manager: zxdg_output_manager_v1::ZxdgOutputManagerV1 = globals
-        .bind(&qh, 1..=3, ())
-        .map_err(|e| unavailable(format!("zxdg_output_manager_v1: {e}")))?;
-    let mut outputs = Vec::new();
-    for global in globals.contents().clone_list() {
-        if global.interface != "wl_output" {
-            continue;
-        }
+    let registry = connection.display().get_registry(&qh, ());
+    let mut state = Discovery {
+        outputs: Vec::new(),
+        globals: Vec::new(),
+        synced: false,
+    };
+    roundtrip_within(&connection, &mut queue, &mut state, deadline)?;
+    let manager_global = state
+        .globals
+        .iter()
+        .find(|global| global.interface == "zxdg_output_manager_v1")
+        .cloned()
+        .ok_or_else(|| {
+            unavailable("zxdg_output_manager_v1: compositor does not provide the global")
+        })?;
+    let manager: zxdg_output_manager_v1::ZxdgOutputManagerV1 =
+        registry.bind(manager_global.name, manager_global.version.min(3), &qh, ());
+    let output_globals: Vec<DiscoveryGlobal> = state
+        .globals
+        .iter()
+        .filter(|global| global.interface == "wl_output")
+        .cloned()
+        .collect();
+    for global in output_globals {
         let output: wl_output::WlOutput =
-            globals
-                .registry()
-                .bind(global.name, global.version.min(4), &qh, ());
+            registry.bind(global.name, global.version.min(4), &qh, ());
         let xdg = manager.get_xdg_output(&output, &qh, ());
-        outputs.push(DiscoveryOutput {
+        state.outputs.push(DiscoveryOutput {
             output,
             xdg,
             name: None,
@@ -772,13 +905,10 @@ fn logical_outputs_inner(deadline: Instant) -> Result<Vec<LogicalOutput>, Deskto
             integer_scale: 1,
         });
     }
-    if outputs.is_empty() {
+    if state.outputs.is_empty() {
         return Err(unavailable("KWin Wayland session reports no outputs"));
     }
-    let mut state = Discovery {
-        outputs,
-        synced: false,
-    };
+    state.globals.clear();
     roundtrip_within(&connection, &mut queue, &mut state, deadline)?;
     roundtrip_within(&connection, &mut queue, &mut state, deadline)?;
     let mut live = Vec::new();
@@ -1030,7 +1160,7 @@ mod tests {
     fn desktop_entry_paths_include_xdg_data_dirs_once() {
         let paths = desktop_entry_paths_from(
             Path::new("/home/me/.local/share"),
-            Some("/usr/local/share:/usr/share:/usr/share:"),
+            Some("/usr/local/share:relative/share:/usr/share:/usr/share:"),
         );
         assert_eq!(
             paths,
@@ -1061,5 +1191,195 @@ mod tests {
                 .is_symlink()
         );
         assert_eq!(std::fs::read_to_string(&target).unwrap(), "new\n");
+    }
+
+    #[test]
+    fn overwriting_an_existing_entry_does_not_add_nodisplay() {
+        let existing =
+            "[Desktop Entry]\nType=Application\nName=DeskDive\nExec=\"/usr/bin/deskdive\"\n";
+        let merged = merge_desktop_entry(
+            Some(existing),
+            Path::new("/usr/bin/deskdive"),
+            &requirements(),
+        )
+        .unwrap();
+        assert!(!merged.contains("NoDisplay="), "{merged}");
+        let visible = "[Desktop Entry]\nType=Application\nName=DeskDive\nNoDisplay=false\nExec=\"/usr/bin/deskdive\"\n";
+        let merged = merge_desktop_entry(
+            Some(visible),
+            Path::new("/usr/bin/deskdive"),
+            &requirements(),
+        )
+        .unwrap();
+        assert!(merged.contains("NoDisplay=false\n"), "{merged}");
+    }
+
+    #[test]
+    fn bare_exec_names_resolve_from_path_and_keep_arguments() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let shadow_dir = tempfile::tempdir().unwrap();
+        let shadow = shadow_dir.path().join("deskdive");
+        std::fs::write(&shadow, b"not executable\n").unwrap();
+        let program = dir.path().join("deskdive");
+        std::fs::write(&program, b"#!/bin/sh\n").unwrap();
+        std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let exe = std::fs::canonicalize(&program).unwrap();
+        let path_env = std::env::join_paths([shadow_dir.path(), dir.path()]).unwrap();
+        let raw = "deskdive run --text-only";
+        assert!(exec_matches_in(raw, &exe, Some(path_env.as_os_str())));
+        assert!(!exec_matches_in(raw, &exe, None));
+        let existing =
+            "[Desktop Entry]\nType=Application\nName=DeskDive\nExec=deskdive run --text-only\n";
+        let merged = merge_desktop_entry_in(
+            Some(existing),
+            &exe,
+            &requirements(),
+            Some(path_env.as_os_str()),
+        )
+        .unwrap();
+        assert!(
+            merged.contains("Exec=deskdive run --text-only\n"),
+            "{merged}"
+        );
+    }
+
+    #[test]
+    fn refusing_to_overwrite_checks_existence_before_reading() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("deskdive.desktop");
+        std::fs::write(&path, [0xff, 0xfe]).unwrap();
+        let error = read_existing_entry(&path, false).unwrap_err();
+        assert!(error.to_string().contains("already exists"), "{error}");
+        let error = read_existing_entry(&path, true).unwrap_err();
+        assert!(!error.to_string().contains("already exists"), "{error}");
+        assert!(
+            read_existing_entry(&dir.path().join("missing"), false)
+                .unwrap()
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn relative_xdg_data_home_is_ignored() {
+        assert_eq!(
+            resolve_data_home(
+                Some(OsStr::new("relative/data")),
+                Some(OsStr::new("/home/me"))
+            )
+            .unwrap(),
+            PathBuf::from("/home/me/.local/share")
+        );
+        assert_eq!(
+            resolve_data_home(Some(OsStr::new("/data/home")), Some(OsStr::new("/home/me")))
+                .unwrap(),
+            PathBuf::from("/data/home")
+        );
+        assert_eq!(
+            resolve_data_home(Some(OsStr::new("")), Some(OsStr::new("/home/me"))).unwrap(),
+            PathBuf::from("/home/me/.local/share")
+        );
+        assert!(resolve_data_home(None, None).is_err());
+    }
+
+    #[test]
+    fn user_entry_shadows_a_system_entry_even_when_broken() {
+        let dir = tempfile::tempdir().unwrap();
+        let user = dir.path().join("user/deskdive.desktop");
+        let system = dir.path().join("system/deskdive.desktop");
+        let exe = Path::new("/tmp/a$b/deskdive");
+        let valid = merge_desktop_entry(None, exe, &requirements()).unwrap();
+        std::fs::create_dir_all(user.parent().unwrap()).unwrap();
+        std::fs::create_dir_all(system.parent().unwrap()).unwrap();
+        std::fs::write(&system, &valid).unwrap();
+        let wrong_exec =
+            merge_desktop_entry(None, Path::new("/usr/bin/other"), &requirements()).unwrap();
+        std::fs::write(&user, &wrong_exec).unwrap();
+        let check = inspect_paths(&[user.clone(), system.clone()], exe, &requirements());
+        assert!(!check.ok, "{check:?}");
+        assert!(
+            check.detail.contains(&user.display().to_string()),
+            "{check:?}"
+        );
+        assert_eq!(check.fix.as_deref(), Some("deskdive register --overwrite"));
+    }
+
+    #[test]
+    fn symlink_chain_writes_atomically_to_the_resolved_target() {
+        use std::os::unix::fs::symlink;
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("real.desktop");
+        let first = dir.path().join("first.desktop");
+        let link = dir.path().join("deskdive.desktop");
+        std::fs::write(&target, "old\n").unwrap();
+        symlink("real.desktop", &first).unwrap();
+        symlink(&first, &link).unwrap();
+        write_preserving_symlink(&link, b"new\n").unwrap();
+        assert!(
+            std::fs::symlink_metadata(&link)
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
+        assert_eq!(std::fs::read_to_string(&target).unwrap(), "new\n");
+        let leftovers: Vec<_> = std::fs::read_dir(dir.path())
+            .unwrap()
+            .flatten()
+            .filter(|entry| entry.file_name().to_string_lossy().ends_with(".tmp"))
+            .collect();
+        assert!(leftovers.is_empty(), "{leftovers:?}");
+    }
+
+    #[test]
+    fn wayland_read_wouldblock_and_interrupt_are_retryable() {
+        assert!(wayland_read_retryable(&std::io::Error::from(
+            std::io::ErrorKind::WouldBlock
+        )));
+        assert!(wayland_read_retryable(&std::io::Error::from(
+            std::io::ErrorKind::Interrupted
+        )));
+        assert!(!wayland_read_retryable(&std::io::Error::from(
+            std::io::ErrorKind::ConnectionReset
+        )));
+    }
+
+    #[test]
+    fn stalled_wayland_discovery_is_bounded() {
+        let (client, _server) = std::os::unix::net::UnixStream::pair().unwrap();
+        let connection = Connection::from_socket(client).unwrap();
+        let started = Instant::now();
+        let error = logical_outputs_from_connection(
+            connection,
+            Instant::now() + Duration::from_millis(120),
+        )
+        .unwrap_err();
+        assert!(
+            started.elapsed() < Duration::from_secs(1),
+            "{:?}",
+            started.elapsed()
+        );
+        assert!(matches!(error, DesktopError::Unavailable(_)), "{error:?}");
+        assert!(error.to_string().contains("did not answer"), "{error}");
+    }
+
+    #[test]
+    fn partial_wayland_header_retries_until_the_deadline() {
+        use std::io::Write as _;
+        let (client, mut server) = std::os::unix::net::UnixStream::pair().unwrap();
+        let connection = Connection::from_socket(client).unwrap();
+        // Leave an incomplete message header in the socket so the read guard
+        // sees a readable socket but cannot dispatch a complete message.
+        server.write_all(&[1, 0, 0, 0]).unwrap();
+        let started = Instant::now();
+        let error = logical_outputs_from_connection(
+            connection,
+            Instant::now() + Duration::from_millis(120),
+        )
+        .unwrap_err();
+        let elapsed = started.elapsed();
+        assert!(elapsed >= Duration::from_millis(80), "{elapsed:?}");
+        assert!(elapsed < Duration::from_secs(1), "{elapsed:?}");
+        assert!(matches!(error, DesktopError::Unavailable(_)), "{error:?}");
+        assert!(error.to_string().contains("did not answer"), "{error}");
     }
 }
