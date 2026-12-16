@@ -45,6 +45,19 @@ r-efi 7.2.0
 https://github.com/r-efi/r-efi
 DeskDive selects Apache-2.0 for this target-specific dependency.
 
+Wayland protocol definitions
+----------------------------
+wayland-protocols-plasma 0.3.12
+https://github.com/KDE/plasma-wayland-protocols
+Generated Rust bindings for the Plasma Wayland protocol extensions, including
+org_kde_kwin_fake_input. The bundled plasma-wayland-protocols XML carries the
+following notice on that protocol:
+SPDX-FileCopyrightText: 2015 Martin Gräßlin
+SPDX-License-Identifier: LGPL-2.1-or-later
+DeskDive uses these files as wire protocol definitions only; the LGPL-2.1-or-later
+text is included at THIRD_PARTY_LICENSES/wayland-protocols-plasma-LGPL-2.1-or-later.txt.
+The Rust bindings crate itself is MIT.
+
 Bundled web fonts (site/assets/fonts)
 -------------------------------------
 JetBrains Mono
@@ -68,3 +81,4 @@ and Space Grotesk under site/assets/fonts/.
 THIRD_PARTY_LICENSES/open-skydive-MIT.txt
 THIRD_PARTY_LICENSES/freefall-MIT.txt
 THIRD_PARTY_LICENSES/tiny-skia-BSD-3-Clause.txt
+THIRD_PARTY_LICENSES/wayland-protocols-plasma-LGPL-2.1-or-later.txt

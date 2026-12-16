@@ -214,10 +214,64 @@ async fn wayland_display(report: &mut Report) -> Result<(), super::Error> {
             "",
         );
     }
+    let caps = desktop.capabilities();
+    if let Some(status) = desktop.input_injection_status() {
+        let disabled_by_default = status.pointer_detail.contains("DESKDIVE_WAYLAND_INPUT");
+        let detail = if caps.input_injection {
+            "via org_kde_kwin_fake_input".to_owned()
+        } else if status.pointer_ready || status.keyboard_ready {
+            format!(
+                "partial: pointer {} ({}); keyboard {} ({})",
+                if status.pointer_ready {
+                    "ready"
+                } else {
+                    "unavailable"
+                },
+                status.pointer_detail,
+                if status.keyboard_ready {
+                    "ready"
+                } else {
+                    "unavailable"
+                },
+                status.keyboard_detail
+            )
+        } else {
+            status.pointer_detail.clone()
+        };
+        let fix = if disabled_by_default {
+            "Wayland input is experimental and disabled by default because physical input takeover is not detected; set DESKDIVE_WAYLAND_INPUT=1 to opt in"
+        } else {
+            "on KDE run deskdive register --overwrite and restart DeskDive; otherwise use --session x11 to drive XWayland windows only"
+        };
+        report.check("Input injection", caps.input_injection, detail, fix);
+        report.check(
+            "Pointer input",
+            status.pointer_ready,
+            status.pointer_detail,
+            fix,
+        );
+        report.check(
+            "Keyboard input",
+            status.keyboard_ready,
+            status.keyboard_detail,
+            fix,
+        );
+    } else {
+        report.check(
+            "Input injection",
+            caps.input_injection,
+            if caps.input_injection {
+                "via org_kde_kwin_fake_input"
+            } else {
+                "not available on Wayland yet"
+            },
+            "use --session x11 to drive XWayland windows only",
+        );
+    }
     report.check(
-        "Input injection",
+        "Physical input monitoring",
         false,
-        "not available on Wayland yet (in development)",
+        "not available on Wayland yet; physical takeover is not detected",
         "use --session x11 to drive XWayland windows only",
     );
     Ok(())

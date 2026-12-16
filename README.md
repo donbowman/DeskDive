@@ -154,6 +154,7 @@ DeskDive's default runtime (`motor = "direct"`, `verify = "os"`) has **zero CUDA
 
 ---
 
+
 ## Use DeskDive from coding agents (MCP)
 
 `deskdive mcp` exposes desktop observation, gated actions, and overlays over newline-delimited JSON-RPC on `stdin`/`stdout` (pass `deskdive mcp --headless` to keep desktop tools active without rendering the HUD pill). Run `deskdive mcp --print-config` to get your canonical binary path:

@@ -616,6 +616,10 @@ fn register_command_writes_merges_and_requires_overwrite() {
         content.contains("X-KDE-DBUS-Restricted-Interfaces=org.kde.KWin.ScreenShot2\n"),
         "{content}"
     );
+    assert!(
+        content.contains("X-KDE-Wayland-Interfaces=org_kde_kwin_fake_input\n"),
+        "{content}"
+    );
 
     // Existing entries are protected unless the user explicitly overwrites them.
     let refused = run(&["register"]);
