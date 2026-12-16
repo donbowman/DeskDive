@@ -273,6 +273,7 @@ fn grim_exit_error(status: &std::process::ExitStatus, stderr: &[u8]) -> DesktopE
 /// never readable by other users and is removed after decoding or on error.
 struct TempShot {
     dir: PathBuf,
+    config: PathBuf,
     path: PathBuf,
 }
 
@@ -292,38 +293,53 @@ impl TempShot {
                     base.display()
                 ))
             })?;
+        let config = dir.join("config");
+        if let Err(e) = std::fs::DirBuilder::new().mode(0o700).create(&config) {
+            let _ = std::fs::remove_dir(&dir);
+            return Err(DesktopError::Unavailable(format!(
+                "cannot create a spectacle config directory in {}: {e}",
+                dir.display()
+            )));
+        }
         let path = dir.join("screen.png");
-        Ok(Self { dir, path })
+        Ok(Self { dir, config, path })
     }
 
     fn path(&self) -> &Path {
         &self.path
     }
+
+    fn config_path(&self) -> &Path {
+        &self.config
+    }
 }
 
 impl Drop for TempShot {
     fn drop(&mut self) {
-        let _ = std::fs::remove_file(&self.path);
-        let _ = std::fs::remove_dir(&self.dir);
+        let _ = std::fs::remove_dir_all(&self.dir);
     }
+}
+
+fn spectacle_command(shot: &TempShot) -> std::process::Command {
+    let mut command = std::process::Command::new("spectacle");
+    command
+        .args([
+            "--background",
+            "--nonotify",
+            "--fullscreen",
+            "--new-instance",
+            "--output",
+        ])
+        .arg(shot.path())
+        .env("XDG_CONFIG_HOME", shot.config_path());
+    command
 }
 
 fn spectacle_frame() -> Result<RgbaImage, DesktopError> {
     let tool = CaptureTool::Spectacle;
     let shot = TempShot::new()?;
-    let output = output_within(
-        std::process::Command::new("spectacle")
-            .args([
-                "--background",
-                "--nonotify",
-                "--fullscreen",
-                "--new-instance",
-                "--output",
-            ])
-            .arg(shot.path()),
-        tool.timeout(),
-    )
-    .map_err(|e| launch_error(tool, e))?;
+    let mut command = spectacle_command(&shot);
+    let output = output_within(&mut command, tool.timeout()).map_err(|e| launch_error(tool, e))?;
     if !output.status.success() {
         return Err(exit_error(tool, &output.status, &output.stderr));
     }
@@ -721,27 +737,27 @@ fn decode_kwin_frame(meta: KWinMeta, mut data: Vec<u8>) -> Result<RgbaImage, Des
     match meta.format {
         // QImage::Format_RGB32: B,G,R,0xff
         4 => {
-            for pixel in data.chunks_exact_mut(4) {
+            for pixel in data.as_chunks_mut::<4>().0 {
                 pixel.swap(0, 2);
                 pixel[3] = 255;
             }
         }
         // QImage::Format_ARGB32: B,G,R,A
         5 => {
-            for pixel in data.chunks_exact_mut(4) {
+            for pixel in data.as_chunks_mut::<4>().0 {
                 pixel.swap(0, 2);
             }
         }
         // QImage::Format_ARGB32_Premultiplied: B,G,R,A (premultiplied)
         6 => {
-            for pixel in data.chunks_exact_mut(4) {
+            for pixel in data.as_chunks_mut::<4>().0 {
                 pixel.swap(0, 2);
                 unpremultiply(pixel);
             }
         }
         // QImage::Format_RGBX8888: R,G,B,X
         16 => {
-            for pixel in data.chunks_exact_mut(4) {
+            for pixel in data.as_chunks_mut::<4>().0 {
                 pixel[3] = 255;
             }
         }
@@ -749,7 +765,7 @@ fn decode_kwin_frame(meta: KWinMeta, mut data: Vec<u8>) -> Result<RgbaImage, Des
         17 => {}
         // QImage::Format_RGBA8888_Premultiplied: R,G,B,A (premultiplied)
         18 => {
-            for pixel in data.chunks_exact_mut(4) {
+            for pixel in data.as_chunks_mut::<4>().0 {
                 unpremultiply(pixel);
             }
         }
@@ -1409,8 +1425,10 @@ mod tests {
     fn a_spectacle_scratch_directory_is_private_and_removed_on_drop() {
         let shot = TempShot::new().unwrap();
         let dir = shot.dir.clone();
+        let config = shot.config.clone();
         let path = shot.path().to_owned();
         assert!(dir.is_dir());
+        assert!(config.is_dir());
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
@@ -1418,10 +1436,22 @@ mod tests {
                 std::fs::metadata(&dir).unwrap().permissions().mode() & 0o777,
                 0o700
             );
+            assert_eq!(
+                std::fs::metadata(&config).unwrap().permissions().mode() & 0o777,
+                0o700
+            );
         }
         std::fs::write(&path, b"not really a png").unwrap();
+        let command = spectacle_command(&shot);
+        assert!(
+            command
+                .get_envs()
+                .any(|(name, value)| name == "XDG_CONFIG_HOME"
+                    && value == Some(config.as_os_str()))
+        );
         drop(shot);
         assert!(!path.exists());
+        assert!(!config.exists());
         assert!(!dir.exists());
     }
 

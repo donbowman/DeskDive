@@ -473,6 +473,11 @@ fn write_preserving_symlink(path: &Path, content: &[u8]) -> Result<(), DesktopEr
     {
         std::fs::create_dir_all(parent).map_err(|e| preservation(parent, e))?;
     }
+    let permissions = match std::fs::metadata(&target) {
+        Ok(metadata) => Some(metadata.permissions()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+        Err(error) => return Err(preservation(path, error)),
+    };
     let temporary = target.with_file_name(format!(
         ".{}.{}.tmp",
         target
@@ -482,6 +487,10 @@ fn write_preserving_symlink(path: &Path, content: &[u8]) -> Result<(), DesktopEr
         uuid::Uuid::new_v4()
     ));
     std::fs::write(&temporary, content)
+        .and_then(|()| match permissions {
+            Some(permissions) => std::fs::set_permissions(&temporary, permissions),
+            None => Ok(()),
+        })
         .and_then(|()| std::fs::rename(&temporary, &target))
         .map_err(|e| {
             let _ = std::fs::remove_file(&temporary);
@@ -649,6 +658,7 @@ pub(super) struct LogicalOutput {
 
 #[derive(Clone, Debug)]
 struct DiscoveryOutput {
+    global_name: u32,
     output: wl_output::WlOutput,
     xdg: zxdg_output_v1::ZxdgOutputV1,
     name: Option<String>,
@@ -693,6 +703,7 @@ impl Dispatch<wl_registry::WlRegistry, ()> for Discovery {
             }),
             wl_registry::Event::GlobalRemove { name } => {
                 state.globals.retain(|global| global.name != name);
+                state.outputs.retain(|output| output.global_name != name);
             }
             _ => {}
         }
@@ -891,10 +902,12 @@ fn logical_outputs_from_connection(
         .cloned()
         .collect();
     for global in output_globals {
+        let global_name = global.name;
         let output: wl_output::WlOutput =
             registry.bind(global.name, global.version.min(4), &qh, ());
         let xdg = manager.get_xdg_output(&output, &qh, ());
         state.outputs.push(DiscoveryOutput {
+            global_name,
             output,
             xdg,
             name: None,
@@ -1176,12 +1189,13 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn writing_through_a_symlink_keeps_the_link() {
-        use std::os::unix::fs::symlink;
+    fn writing_through_a_symlink_keeps_the_link_and_target_permissions() {
+        use std::os::unix::fs::{PermissionsExt, symlink};
         let dir = tempfile::tempdir().unwrap();
         let target = dir.path().join("real.desktop");
         let link = dir.path().join("deskdive.desktop");
         std::fs::write(&target, "old\n").unwrap();
+        std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o600)).unwrap();
         symlink(&target, &link).unwrap();
         write_preserving_symlink(&link, b"new\n").unwrap();
         assert!(
@@ -1191,6 +1205,10 @@ mod tests {
                 .is_symlink()
         );
         assert_eq!(std::fs::read_to_string(&target).unwrap(), "new\n");
+        assert_eq!(
+            std::fs::metadata(&target).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
     }
 
     #[test]
