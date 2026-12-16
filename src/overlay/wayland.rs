@@ -1573,7 +1573,12 @@ fn compose_bgra(
 ) -> Vec<u8> {
     let len = width as usize * height as usize * 4;
     let mut out = vec![0u8; len];
-    for (dst, src) in out.chunks_exact_mut(4).zip(canvas_rgba.chunks_exact(4)) {
+    for (dst, src) in out
+        .as_chunks_mut::<4>()
+        .0
+        .iter_mut()
+        .zip(canvas_rgba.as_chunks::<4>().0)
+    {
         dst.copy_from_slice(&[src[2], src[1], src[0], src[3]]);
     }
     if let Some((pill, offset_x, offset_y)) = pill {
