@@ -26,6 +26,10 @@ struct TestSurfaces {
     editing: bool,
     lost_target: bool,
     fail_hide: bool,
+    hide_leaves_hidden: bool,
+    fail_show: bool,
+    fail_show_commits: bool,
+    unavailable: bool,
     full_redraw: bool,
     inputs: Vec<UiInput>,
     canvas_updates: usize,
@@ -48,6 +52,9 @@ impl Surfaces for TestSurfaces {
     fn pill_top_inset(&self) -> ResultOf<u32> {
         Ok(self.pill_top_inset)
     }
+    fn ready(&self) -> bool {
+        !self.unavailable
+    }
     fn take_full_redraw(&mut self) -> bool {
         std::mem::take(&mut self.full_redraw)
     }
@@ -68,11 +75,25 @@ impl Surfaces for TestSurfaces {
         Ok(())
     }
     fn set_visible(&mut self, visible: bool) -> ResultOf<()> {
+        if visible && self.fail_show {
+            if self.fail_show_commits {
+                self.visible = true;
+                self.editing = false;
+            }
+            return Err(OverlayError::Backend("show failed".into()));
+        }
         if !visible && self.fail_hide {
+            if self.hide_leaves_hidden {
+                self.visible = false;
+                self.editing = false;
+            }
             return Err(OverlayError::Backend("hide failed".into()));
         }
         self.visible = visible;
         Ok(())
+    }
+    fn is_visible(&self) -> bool {
+        self.visible
     }
     fn set_editing(&mut self, editing: bool) -> ResultOf<()> {
         assert!(!editing || self.visible);
@@ -524,4 +545,100 @@ fn full_redraw_forces_canvas_rebuild_even_when_scene_is_unchanged() {
     hud.windows.full_redraw = true;
     hud.present(scene(PillState::Running)).unwrap();
     assert_eq!(hud.windows.canvas_updates, 2);
+}
+
+#[test]
+fn stop_click_history_survives_two_scene_transitions() {
+    let mut hud = Hud::new(TestSurfaces::default(), Events::default());
+    let mut events = hud.events.stream();
+    hud.present(scene(PillState::Running)).unwrap();
+    let stop = hud.layout.as_ref().unwrap().stop.unwrap();
+    hud.present(scene(PillState::Paused)).unwrap();
+    hud.present(scene(PillState::Terminated)).unwrap();
+    hud.windows.inputs.push(UiInput::Click {
+        x: stop.x + stop.width as i32 / 2,
+        y: stop.y + stop.height as i32 / 2,
+        revision: Some(1),
+    });
+    hud.poll().unwrap();
+    assert_eq!(
+        events.next().now_or_never().unwrap().unwrap().unwrap(),
+        OverlayEvent::StopClicked
+    );
+}
+
+#[test]
+fn failed_hide_rollback_does_not_restore_focus_until_restore_shows_the_hud() {
+    let mut hud = Hud::new(TestSurfaces::default(), Events::default());
+    hud.present(scene(PillState::Editing)).unwrap();
+    assert!(hud.windows.visible && hud.windows.editing);
+    hud.windows.fail_hide = true;
+    hud.windows.hide_leaves_hidden = true;
+    assert!(hud.request(Command::Hide).is_err());
+    assert!(!hud.windows.visible);
+    assert!(!hud.windows.editing, "must not focus an invisible HUD");
+    assert_eq!(hud.hidden, 0);
+    assert!(hud.needs_show);
+    hud.request(Command::Restore).unwrap();
+    assert!(hud.windows.visible);
+    assert!(hud.windows.editing);
+    assert!(!hud.needs_show);
+}
+
+#[test]
+fn failed_restore_keeps_nesting_and_visibility_recovery_separate() {
+    let mut hud = Hud::new(TestSurfaces::default(), Events::default());
+    hud.present(scene(PillState::Editing)).unwrap();
+    hud.request(Command::Hide).unwrap();
+    assert_eq!(hud.hidden, 1);
+    assert!(!hud.windows.visible && !hud.windows.editing);
+    hud.windows.fail_show = true;
+    hud.windows.fail_show_commits = true;
+    assert!(hud.request(Command::Restore).is_err());
+    assert_eq!(
+        hud.hidden, 0,
+        "the hide barrier ended even though show failed"
+    );
+    assert!(hud.needs_show);
+    // A later hide must not assume the HUD is already hidden just because the
+    // previous restore failed after committing visible buffers.
+    hud.request(Command::Hide).unwrap();
+    assert!(!hud.windows.visible);
+    hud.windows.fail_show = false;
+    hud.request(Command::Restore).unwrap();
+    assert!(hud.windows.visible);
+    assert!(hud.windows.editing);
+}
+
+#[test]
+fn deferred_redraw_after_focus_loss_does_not_reacquire_editing() {
+    let mut hud = Hud::new(TestSurfaces::default(), Events::default());
+    let mut events = hud.events.stream();
+    hud.present(scene(PillState::Editing)).unwrap();
+    assert!(hud.windows.editing);
+    hud.windows.inputs = vec![UiInput::FocusLost, UiInput::Redraw];
+    hud.poll().unwrap();
+    assert_eq!(
+        events.next().now_or_never().unwrap().unwrap().unwrap(),
+        OverlayEvent::CancelEdit
+    );
+    assert!(!hud.editing);
+    assert!(
+        !hud.windows.editing,
+        "deferred redraw must not re-enable exclusive editing"
+    );
+}
+
+#[test]
+fn present_defers_while_no_surface_is_ready() {
+    let mut hud = Hud::new(TestSurfaces::default(), Events::default());
+    hud.windows.unavailable = true;
+    hud.present(scene(PillState::Running)).unwrap();
+    assert_eq!(hud.windows.canvas_updates, 0);
+    assert!(!hud.windows.visible);
+    hud.windows.unavailable = false;
+    hud.windows.inputs.push(UiInput::Redraw);
+    hud.poll().unwrap();
+    assert_eq!(hud.windows.canvas_updates, 1);
+    assert!(hud.windows.visible);
 }

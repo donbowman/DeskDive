@@ -1,7 +1,7 @@
 //! Single owner for native windows. Present/hide/restore acknowledgements are
 //! sent only after the platform call completes, including server round trips.
 
-use std::{sync::mpsc, thread, time::Duration};
+use std::{collections::VecDeque, sync::mpsc, thread, time::Duration};
 use tiny_skia::Pixmap;
 use tokio::sync::{broadcast, oneshot};
 
@@ -46,6 +46,16 @@ pub(super) trait Surfaces {
         revision: u64,
     ) -> ResultOf<()>;
     fn set_visible(&mut self, visible: bool) -> ResultOf<()>;
+    /// Whether the surfaces are confirmed visible rather than hidden or
+    /// uncertain after a failed visibility rollback.
+    fn is_visible(&self) -> bool {
+        true
+    }
+    /// Whether the surfaces have a usable workspace. Native Wayland can
+    /// temporarily have no configured outputs during hotplug.
+    fn ready(&self) -> bool {
+        true
+    }
     fn set_editing(&mut self, editing: bool) -> ResultOf<()>;
     fn poll(&mut self) -> ResultOf<Vec<UiInput>>;
 }
@@ -234,6 +244,8 @@ impl Overlay for NativeOverlay {
     }
 }
 
+const SNAPSHOT_HISTORY: usize = 4;
+
 struct LayoutSnapshot {
     revision: u64,
     layout: PillLayout,
@@ -249,8 +261,10 @@ struct Hud<S> {
     layout_workspace: Rect,
     layout: Option<PillLayout>,
     layout_revision: u64,
-    previous: Option<LayoutSnapshot>,
+    previous: VecDeque<LayoutSnapshot>,
     hidden: usize,
+    shown: bool,
+    needs_show: bool,
     editing: bool,
     command: String,
     countdown: Option<String>,
@@ -284,8 +298,10 @@ impl<S: Surfaces> Hud<S> {
             },
             layout: None,
             layout_revision: 0,
-            previous: None,
+            previous: VecDeque::new(),
             hidden: 0,
+            shown: false,
+            needs_show: false,
             editing: false,
             command: String::new(),
             countdown: None,
@@ -308,29 +324,72 @@ impl<S: Surfaces> Hud<S> {
                         self.windows.set_editing(false)?;
                     }
                     if let Err(error) = self.windows.set_visible(false) {
-                        if was_editing {
-                            let _ = self.windows.set_editing(true);
+                        if self.windows.is_visible() {
+                            if was_editing {
+                                let _ = self.windows.set_editing(true);
+                            }
+                            self.shown = true;
+                        } else {
+                            // Rollback failed: the HUD is hidden or uncertain.
+                            // Never re-enable exclusive focus on it here; the
+                            // paired Restore (or the next Present) must show it
+                            // again before editing can resume.
+                            self.shown = false;
+                            self.needs_show = true;
                         }
                         return Err(error);
                     }
+                    self.shown = false;
+                    self.needs_show = false;
                 }
                 self.hidden += 1;
                 Ok(())
             }
             Command::Restore => {
-                if self.hidden == 1 && self.scene.is_some() {
-                    self.windows.set_visible(true)?;
-                    if self.editing {
+                let was_hidden = self.hidden > 0;
+                self.hidden = self.hidden.saturating_sub(1);
+                if self.hidden == 0 && self.scene.is_some() {
+                    let restore_focus = was_hidden || self.needs_show;
+                    let need_show = restore_focus || !self.shown || !self.windows.is_visible();
+                    if need_show {
+                        if let Err(error) = self.windows.set_visible(true) {
+                            self.shown = false;
+                            self.needs_show = true;
+                            return Err(error);
+                        }
+                        self.shown = true;
+                        self.needs_show = false;
+                    }
+                    if restore_focus && self.editing && self.shown && self.windows.is_visible() {
                         self.windows.set_editing(true)?;
                     }
                 }
-                self.hidden = self.hidden.saturating_sub(1);
                 Ok(())
             }
         }
     }
 
     fn present(&mut self, scene: Scene) -> ResultOf<()> {
+        self.present_scene(scene, true)
+    }
+
+    fn present_scene(&mut self, scene: Scene, allow_editing: bool) -> ResultOf<()> {
+        if !self.windows.ready() {
+            // No configured outputs remain (for example during a display
+            // switch). Keep the latest scene and wait for a layer to return.
+            if !matches!(scene.pill, PillState::Editing) {
+                self.command.clear();
+            }
+            if !matches!(scene.pill, PillState::Reviewing(_)) {
+                self.answered = None;
+            }
+            self.countdown = scene.pill.countdown(Instant::now());
+            self.editing = false;
+            self.shown = false;
+            self.needs_show = true;
+            self.scene = Some(scene);
+            return Ok(());
+        }
         let workspace = self.windows.workspace()?;
         let dock = self.windows.pill_dock()?;
         let top_offset = self
@@ -339,8 +398,8 @@ impl<S: Surfaces> Hud<S> {
         let layout_workspace = dock;
         let full_redraw = self.windows.take_full_redraw();
         let render_scene = self.windows.map_scene(&scene)?;
-        let editing = scene.pill == PillState::Editing;
-        if !editing {
+        let editing = allow_editing && scene.pill == PillState::Editing;
+        if scene.pill != PillState::Editing {
             self.command.clear();
         }
         let old_revision = self.layout_revision;
@@ -391,10 +450,21 @@ impl<S: Surfaces> Hud<S> {
             frame.layout
         };
         if self.hidden == 0 {
-            if self.scene.is_none() {
-                self.windows.set_visible(true)?;
+            let need_show = !self.shown || self.needs_show || !self.windows.is_visible();
+            let did_show = need_show;
+            if need_show {
+                if let Err(error) = self.windows.set_visible(true) {
+                    self.shown = false;
+                    self.needs_show = true;
+                    return Err(error);
+                }
+                self.shown = true;
+                self.needs_show = false;
             }
-            if editing != self.editing {
+            if (editing != self.editing || (did_show && editing))
+                && self.shown
+                && self.windows.is_visible()
+            {
                 // Only the controller's Editing scene acknowledges that automation
                 // has paused. BeginEdit itself never takes keyboard focus.
                 self.windows.set_editing(editing)?;
@@ -408,7 +478,14 @@ impl<S: Surfaces> Hud<S> {
         self.workspace = workspace;
         self.layout_workspace = layout_workspace;
         self.layout_revision = revision;
-        self.previous = old_snapshot;
+        if let Some(snapshot) = old_snapshot
+            && snapshot.revision != revision
+        {
+            self.previous.push_back(snapshot);
+            while self.previous.len() > SNAPSHOT_HISTORY {
+                self.previous.pop_front();
+            }
+        }
         self.layout = Some(layout);
         self.scene = Some(scene);
         Ok(())
@@ -416,7 +493,7 @@ impl<S: Surfaces> Hud<S> {
 
     fn finish_edit(&mut self) -> ResultOf<String> {
         if self.editing {
-            if self.hidden == 0 {
+            if self.hidden == 0 && self.shown && self.windows.is_visible() {
                 self.windows.set_editing(false)?;
             }
             self.editing = false;
@@ -460,6 +537,7 @@ impl<S: Surfaces> Hud<S> {
             self.emit(OverlayEvent::CancelClicked(prompt.review_id))?;
         }
         let mut needs_redraw = false;
+        let mut canceled_editing = false;
         for input in inputs {
             match input {
                 UiInput::Redraw => {
@@ -478,8 +556,9 @@ impl<S: Surfaces> Hud<S> {
                             .and_then(|layout| layout.hit_test(&state, x, y, now)),
                         Some(revision) => self
                             .previous
-                            .as_ref()
-                            .filter(|old| old.revision == revision)
+                            .iter()
+                            .rev()
+                            .find(|old| old.revision == revision)
                             .and_then(|old| old.layout.hit_test(&old.state, x, y, now))
                             .filter(|event| *event == OverlayEvent::StopClicked),
                     };
@@ -500,11 +579,13 @@ impl<S: Surfaces> Hud<S> {
                 }
                 UiInput::Enter if self.editing && !self.command.trim().is_empty() => {
                     let command = self.finish_edit()?;
+                    canceled_editing = true;
                     self.emit(OverlayEvent::SubmitCommand(command))?;
                     repaint = true;
                 }
                 UiInput::Escape | UiInput::FocusLost if self.editing => {
                     self.finish_edit()?;
+                    canceled_editing = true;
                     self.emit(OverlayEvent::CancelEdit)?;
                     repaint = true;
                 }
@@ -518,7 +599,7 @@ impl<S: Surfaces> Hud<S> {
         }
         if needs_redraw {
             let scene = self.scene.clone().unwrap();
-            self.present(scene)?;
+            self.present_scene(scene, !canceled_editing)?;
             repaint = false;
         }
         if repaint && let Some(layout) = &self.layout {

@@ -785,6 +785,11 @@ enum Command {
     },
     SendCaps(u32),
     SendKeymap(KeymapMode),
+    SendClick {
+        output: String,
+        x: f64,
+        y: f64,
+    },
     Shutdown,
 }
 
@@ -981,6 +986,9 @@ fn handle_command(
             if let Some(keyboard) = data.keyboard.clone() {
                 send_keymap(handle, &keyboard, mode);
             }
+        }
+        Command::SendClick { output, x, y } => {
+            send_pointer_click(handle, data, &output, x, y);
         }
         Command::Shutdown => return true,
     }
@@ -1428,8 +1436,8 @@ fn rearranging_outputs_moves_host_and_editing_focus() {
         ..Default::default()
     });
     let mut windows = compositor.windows().unwrap();
-    pump_until(&mut windows, Duration::from_secs(1), |_| {
-        compositor.log().get_keyboard >= 1
+    pump_until(&mut windows, Duration::from_secs(1), |windows| {
+        compositor.log().get_keyboard >= 1 && windows.state.keymap_received
     });
     if !windows.state.xkb_usable() {
         eprintln!("skipping editing focus check: libxkbcommon/keymap unavailable");
@@ -1659,8 +1667,8 @@ fn closed_layer_drops_focus_and_workspace_moves_to_remaining_output() {
         ..Default::default()
     });
     let mut windows = compositor.windows().unwrap();
-    pump_until(&mut windows, Duration::from_secs(1), |_| {
-        compositor.log().get_keyboard >= 1
+    pump_until(&mut windows, Duration::from_secs(1), |windows| {
+        compositor.log().get_keyboard >= 1 && windows.state.keymap_received
     });
     let editing_supported = windows.state.xkb_usable();
     let workspace = windows.workspace().unwrap();
@@ -1747,8 +1755,8 @@ fn editing_requires_usable_xkb_and_releases_on_invalid_keymap() {
         ..Default::default()
     });
     let mut windows = compositor.windows().unwrap();
-    pump_until(&mut windows, Duration::from_secs(1), |_| {
-        compositor.log().get_keyboard >= 1
+    pump_until(&mut windows, Duration::from_secs(1), |windows| {
+        compositor.log().get_keyboard >= 1 && windows.state.keymap_received
     });
     if !windows.state.xkb_usable() {
         eprintln!("skipping invalid keymap check: libxkbcommon/keymap unavailable");
@@ -1787,8 +1795,8 @@ fn editing_requires_usable_xkb_and_releases_on_invalid_keymap() {
         ..Default::default()
     });
     let mut windows = compositor.windows().unwrap();
-    pump_until(&mut windows, Duration::from_secs(1), |_| {
-        compositor.log().get_keyboard >= 1
+    pump_until(&mut windows, Duration::from_secs(1), |windows| {
+        compositor.log().get_keyboard >= 1 && windows.state.keymap_received
     });
     assert!(!windows.state.xkb_usable());
     let workspace = windows.workspace().unwrap();
@@ -1855,206 +1863,96 @@ fn redundant_editing_release_does_not_commit() {
 }
 
 #[test]
-fn native_scene_maps_to_logical_output_layout_and_negative_origins() {
+fn scene_maps_proportionally_to_the_logical_workspace() {
     let workspace = Rect {
-        x: -200,
+        x: 0,
         y: 0,
-        width: 300,
-        height: 100,
+        width: 1600,
+        height: 600,
     };
-    let outputs = vec![
-        OutputGeometry {
-            logical: Rect {
-                x: -200,
-                y: 0,
-                width: 200,
-                height: 100,
-            },
-            native_bounds: Rect {
-                x: 0,
-                y: 0,
-                width: 200,
-                height: 100,
-            },
-            scale: 1.0,
-        },
-        OutputGeometry {
-            logical: Rect {
-                x: 0,
-                y: 0,
-                width: 100,
-                height: 100,
-            },
-            native_bounds: Rect {
-                x: 400,
-                y: 0,
-                width: 200,
-                height: 200,
-            },
-            scale: 2.0,
-        },
-    ];
-    let norm = |x: f64, y: f64| NormPoint {
-        x: x / 299.0,
-        y: y / 99.0,
-    };
+    // A uniform 2x grim capture on a 1x+2x desktop has the same dimensions as
+    // a native union would, but must still use proportional logical mapping.
     let scene_bounds = Rect {
         x: 0,
         y: 0,
-        width: 600,
-        height: 200,
+        width: 3200,
+        height: 1200,
     };
-    let scaled_scene = Scene {
+    let center = NormPoint::from_pixel(scene_bounds, 400, 400).unwrap();
+    let scene = Scene {
         revision: 2,
         bounds: scene_bounds,
         shapes: vec![
             OverlayShape::Circle {
-                center: NormPoint::from_pixel(scene_bounds, 500, 100).unwrap(),
+                center,
                 radius_px: 20.0,
             },
             OverlayShape::Box {
                 bounds: Rect {
                     x: 400,
-                    y: 0,
-                    width: 200,
-                    height: 200,
-                },
-            },
-            // Boxes touching an output's right/bottom edge must stay on the
-            // same monitor rather than falling through to proportional scale.
-            OverlayShape::Box {
-                bounds: Rect {
-                    x: 0,
-                    y: 0,
-                    width: 200,
-                    height: 100,
+                    y: 400,
+                    width: 800,
+                    height: 400,
                 },
             },
         ],
         pill: PillState::Running,
     };
-    let mapped = map_scene_to_logical(&scaled_scene, workspace, &outputs).unwrap();
+    let mapped = map_scene_to_logical(&scene, workspace).unwrap();
     assert_eq!(mapped.bounds, workspace);
     assert_eq!(
         mapped.shapes[0],
         OverlayShape::Circle {
-            center: norm(250.0, 50.0),
-            radius_px: 10.0,
-        }
-    );
-    assert_eq!(
-        mapped.shapes[1],
-        OverlayShape::Box {
-            bounds: Rect {
-                x: 0,
-                y: 0,
-                width: 100,
-                height: 100,
-            },
-        }
-    );
-    assert_eq!(
-        mapped.shapes[2],
-        OverlayShape::Box {
-            bounds: Rect {
-                x: -200,
-                y: 0,
-                width: 200,
-                height: 100,
-            },
-        }
-    );
-
-    // A single-monitor native capture maps only within that monitor.
-    let monitor_bounds = Rect {
-        x: 0,
-        y: 0,
-        width: 200,
-        height: 100,
-    };
-    let monitor_scene = Scene {
-        revision: 3,
-        bounds: monitor_bounds,
-        shapes: vec![
-            OverlayShape::Circle {
-                center: NormPoint::from_pixel(monitor_bounds, 100, 50).unwrap(),
-                radius_px: 20.0,
-            },
-            OverlayShape::Box {
-                bounds: Rect {
-                    x: 0,
-                    y: 0,
-                    width: 200,
-                    height: 100,
-                },
-            },
-        ],
-        pill: PillState::Running,
-    };
-    let mapped = map_scene_to_logical(&monitor_scene, workspace, &outputs).unwrap();
-    assert_eq!(
-        mapped.shapes[0],
-        OverlayShape::Circle {
-            center: norm(100.0, 50.0),
+            center,
             radius_px: 20.0,
         }
     );
-    assert_eq!(
-        mapped.shapes[1],
-        OverlayShape::Box {
-            bounds: Rect {
-                x: -200,
-                y: 0,
-                width: 200,
-                height: 100,
-            },
+    match mapped.shapes[1] {
+        OverlayShape::Box { bounds } => {
+            assert_eq!(bounds.x, 200);
+            assert_eq!(bounds.y, 200);
+            assert_eq!(bounds.width, 400);
+            assert!(bounds.height.abs_diff(200) <= 1, "{bounds:?}");
         }
-    );
+        ref other => panic!("unexpected shape {other:?}"),
+    }
 
-    // A non-native capture smaller than the native union must not enter the
-    // per-output native path even when it fits inside the union.
-    let fallback_scene = Scene {
-        revision: 4,
-        bounds: Rect {
-            x: 0,
-            y: 0,
-            width: 300,
-            height: 100,
-        },
-        shapes: vec![
-            OverlayShape::Circle {
-                center: NormPoint { x: 0.5, y: 0.5 },
-                radius_px: 10.0,
+    let negative = Rect {
+        x: -200,
+        y: 0,
+        width: 300,
+        height: 100,
+    };
+    let small = Rect {
+        x: 0,
+        y: 0,
+        width: 300,
+        height: 100,
+    };
+    let scene = Scene {
+        revision: 3,
+        bounds: small,
+        shapes: vec![OverlayShape::Box {
+            bounds: Rect {
+                x: 0,
+                y: 0,
+                width: 150,
+                height: 50,
             },
-            OverlayShape::Box {
-                bounds: Rect {
-                    x: 0,
-                    y: 0,
-                    width: 150,
-                    height: 50,
-                },
-            },
-        ],
+        }],
         pill: PillState::Running,
     };
-    let mapped = map_scene_to_logical(&fallback_scene, workspace, &outputs).unwrap();
+    let mapped = map_scene_to_logical(&scene, negative).unwrap();
     assert_eq!(
-        mapped.shapes[0],
-        OverlayShape::Circle {
-            center: NormPoint { x: 0.5, y: 0.5 },
-            radius_px: 10.0,
-        }
-    );
-    assert_eq!(
-        mapped.shapes[1],
-        OverlayShape::Box {
+        mapped.shapes,
+        vec![OverlayShape::Box {
             bounds: Rect {
                 x: -200,
                 y: 0,
                 width: 150,
                 height: 50,
             },
-        }
+        }]
     );
 }
 
@@ -2128,22 +2026,9 @@ fn compose_swizzles_to_argb8888_and_blends_pill_over_canvas() {
 
 #[test]
 fn pointer_coordinates_use_floor_for_right_edge_pixels() {
-    let output = (1434, 1600);
-    let pill = Rect {
-        x: 1500,
-        y: 1618,
-        width: 512,
-        height: 56,
-    };
-    assert_eq!(pill_click_position(output, (100.0, 40.0), pill), (34, 22));
-    assert_eq!(pill_click_position(output, (50.4, 18.2), pill), (-16, 0));
-    let edge_pill = Rect {
-        x: 0,
-        y: 0,
-        width: 10,
-        height: 10,
-    };
-    assert_eq!(pill_click_position((0, 0), (9.6, 9.9), edge_pill), (9, 9));
+    assert_eq!(pill_click_position((100.0, 40.0), (66, 18)), (34, 22));
+    assert_eq!(pill_click_position((50.4, 18.2), (66, 18)), (-16, 0));
+    assert_eq!(pill_click_position((9.6, 9.9), (0, 0)), (9, 9));
 }
 
 #[test]
@@ -2192,4 +2077,168 @@ fn failed_rollback_after_hide_timeout_marks_overlay_hidden() {
     windows.set_visible(true).unwrap();
     assert!(windows.visible);
     assert!(windows.state.displayed.is_some());
+}
+
+#[test]
+fn output_translation_redraws_and_keeps_pointer_mapping_local() {
+    let spec = OutputSpec::new("out-0", 84, 0, 800, 300);
+    let mut compositor = MockCompositor::new(MockOptions {
+        outputs: vec![spec],
+        initial_caps: Some(3),
+        ..Default::default()
+    });
+    let mut windows = compositor.windows().unwrap();
+    pump_until(&mut windows, Duration::from_secs(1), |_| {
+        compositor.log().get_pointer >= 1
+    });
+    let workspace = windows.workspace().unwrap();
+    assert_eq!(workspace.x, 84);
+    let host_space = windows.pill_workspace(workspace).unwrap();
+    let layout = PillLayout::new(&scene(PillState::Paused, workspace), host_space);
+    present_visible(&mut windows, workspace, layout.bounds, 1);
+    assert!(windows.take_full_redraw());
+    let stop = layout.stop.unwrap();
+    let stop_local = (
+        stop.x + stop.width as i32 / 2,
+        stop.y + stop.height as i32 / 2,
+    );
+    let pill_local = windows.state.displayed.as_ref().unwrap().pill_local;
+
+    compositor.command(Command::SetOutputLayout {
+        name: "out-0".into(),
+        position: (0, 0),
+        size: (800, 300),
+    });
+    pump_until(&mut windows, Duration::from_secs(2), |windows| {
+        windows
+            .state
+            .outputs
+            .iter()
+            .any(|output| output.position == Some((0, 0)))
+            && windows.state.layers.iter().all(|layer| layer.configured)
+    });
+    assert!(
+        windows.take_full_redraw(),
+        "translation must trigger a geometry redraw"
+    );
+
+    // Click the old surface coordinates before any redraw updates Displayed.
+    compositor.command(Command::SendClick {
+        output: "out-0".into(),
+        x: f64::from(pill_local.0 + stop_local.0),
+        y: f64::from(pill_local.1 + stop_local.1),
+    });
+    let inputs = windows.poll().unwrap();
+    let click = inputs
+        .into_iter()
+        .find_map(|input| match input {
+            UiInput::Click { x, y, revision } => Some((x, y, revision)),
+            _ => None,
+        })
+        .expect("click from translated output");
+    assert_eq!(click, (stop_local.0, stop_local.1, Some(1)));
+    assert_eq!(
+        layout.hit_test(
+            &PillState::Paused,
+            click.0,
+            click.1,
+            tokio::time::Instant::now()
+        ),
+        Some(OverlayEvent::StopClicked)
+    );
+}
+
+#[test]
+fn removing_an_equal_output_forces_a_redraw() {
+    let specs = vec![
+        OutputSpec::new("out-0", 0, 0, 800, 300),
+        OutputSpec::new("out-1", 800, 0, 800, 300),
+    ];
+    let mut compositor = MockCompositor::new(MockOptions {
+        outputs: specs,
+        ..Default::default()
+    });
+    let mut windows = compositor.windows().unwrap();
+    let workspace = windows.workspace().unwrap();
+    let layout = PillLayout::new(
+        &scene(PillState::Running, workspace),
+        windows.pill_workspace(workspace).unwrap(),
+    );
+    present_visible(&mut windows, workspace, layout.bounds, 1);
+    let _ = windows.take_full_redraw();
+    compositor.command(Command::RemoveOutput("out-1".into()));
+    let inputs = pump_until(&mut windows, Duration::from_secs(2), |windows| {
+        windows.state.outputs.len() == 1
+            && windows.state.layers.len() == 1
+            && windows.state.layers.iter().all(|layer| layer.configured)
+    });
+    assert_eq!(windows.workspace().unwrap().width, 800);
+    assert!(windows.take_full_redraw());
+    assert!(inputs.iter().any(|input| matches!(input, UiInput::Redraw)));
+}
+
+#[test]
+fn removing_the_last_output_defers_until_a_new_layer_returns() {
+    let spec = OutputSpec::new("out-0", 0, 0, 320, 200);
+    let mut compositor = MockCompositor::new(MockOptions {
+        outputs: vec![spec],
+        ..Default::default()
+    });
+    let mut windows = compositor.windows().unwrap();
+    let workspace = windows.workspace().unwrap();
+    let layout = PillLayout::new(&scene(PillState::Running, workspace), workspace);
+    present_visible(&mut windows, workspace, layout.bounds, 1);
+    let _ = windows.take_full_redraw();
+    compositor.command(Command::RemoveOutput("out-0".into()));
+    pump_until(&mut windows, Duration::from_secs(2), |windows| {
+        windows.state.outputs.is_empty() && windows.state.layers.is_empty()
+    });
+    assert!(!windows.ready());
+    assert!(windows.workspace().is_err());
+    compositor.command(Command::AddOutput(OutputSpec::new("out-1", 0, 0, 320, 200)));
+    let inputs = pump_until(&mut windows, Duration::from_secs(2), |windows| {
+        windows.ready()
+            && windows.state.layers.len() == 1
+            && windows.state.layers.iter().all(|layer| layer.configured)
+    });
+    assert!(windows.take_full_redraw());
+    assert!(inputs.iter().any(|input| matches!(input, UiInput::Redraw)));
+}
+
+#[test]
+fn stalled_registry_is_bounded_during_startup() {
+    let (client, _server) = std::os::unix::net::UnixStream::pair().unwrap();
+    let connection = Connection::from_socket(client).unwrap();
+    let started = Instant::now();
+    let error = Windows::with_connection(connection).err().unwrap();
+    assert!(
+        started.elapsed() < Duration::from_secs(2),
+        "{:?}",
+        started.elapsed()
+    );
+    assert!(matches!(error, OverlayError::Unavailable(_)), "{error:?}");
+    assert!(error.to_string().contains("timed out"), "{error}");
+}
+
+#[test]
+fn pill_anchor_prefers_a_wide_output_over_a_narrow_panel() {
+    let specs = vec![
+        OutputSpec::new("panel", 0, 0, 320, 200),
+        OutputSpec::new("main", 320, 0, 800, 200),
+    ];
+    let mut compositor = MockCompositor::new(MockOptions {
+        outputs: specs,
+        ..Default::default()
+    });
+    let windows = compositor.windows().unwrap();
+    let workspace = windows.workspace().unwrap();
+    assert_eq!(
+        windows.pill_workspace(workspace).unwrap(),
+        Rect {
+            x: 320,
+            y: 0,
+            width: 800,
+            height: 200
+        }
+    );
 }

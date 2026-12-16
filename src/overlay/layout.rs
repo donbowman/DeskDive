@@ -26,6 +26,8 @@ pub(super) mod appkit_geometry {
     }
 }
 
+pub(super) const MAX_PILL_WIDTH: u32 = 672;
+
 impl PillState {
     pub fn status(&self) -> &'static str {
         match self {
@@ -84,7 +86,7 @@ impl PillLayout {
         let stopped = scene.pill == PillState::Terminated;
         let width = match &scene.pill {
             PillState::Reviewing(_) => 656,
-            PillState::Paused => 672,
+            PillState::Paused => MAX_PILL_WIDTH,
             PillState::Terminated => 148,
             _ => 512,
         }

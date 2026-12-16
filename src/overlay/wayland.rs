@@ -17,7 +17,6 @@ use memmap2::MmapMut;
 use tiny_skia::Pixmap;
 use wayland_client::{
     Connection, Dispatch, EventQueue, Proxy, QueueHandle, WEnum, delegate_noop,
-    globals::{GlobalListContents, registry_queue_init},
     protocol::{
         wl_buffer, wl_callback, wl_compositor, wl_keyboard, wl_output, wl_pointer, wl_region,
         wl_registry, wl_seat, wl_shm, wl_shm_pool, wl_surface,
@@ -53,11 +52,7 @@ struct Output {
     name: String,
     position: Option<(i32, i32)>,
     logical_size: Option<(i32, i32)>,
-    mode: Option<(u32, u32)>,
-    quarter_turn: bool,
-    integer_scale: i32,
-    scale: f64,
-    native_bounds: Option<Rect>,
+    logical_bounds: Option<Rect>,
 }
 
 impl Output {
@@ -73,25 +68,6 @@ impl Output {
             width: width as u32,
             height: height as u32,
         })
-    }
-
-    fn native_size(&self) -> Option<(u32, u32)> {
-        match self.mode {
-            Some((w, h)) if self.quarter_turn => Some((h, w)),
-            Some((w, h)) => Some((w, h)),
-            None => {
-                let (width, height) = self.logical_size?;
-                if width <= 0 || height <= 0 {
-                    return None;
-                }
-                let scale = f64::from(self.integer_scale.max(1));
-                Some((
-                    (f64::from(width) * scale).round() as u32,
-                    (f64::from(height) * scale).round() as u32,
-                ))
-            }
-        }
-        .filter(|(w, h)| *w > 0 && *h > 0)
     }
 }
 
@@ -115,7 +91,7 @@ struct ShmBuffer {
 #[derive(Clone)]
 struct Displayed {
     host: wayland_client::backend::ObjectId,
-    bounds: Rect,
+    pill_local: (i32, i32),
     revision: u64,
 }
 
@@ -283,7 +259,15 @@ impl Drop for Xkb {
     }
 }
 
+#[derive(Clone, Debug)]
+struct RegistryGlobal {
+    name: u32,
+    interface: String,
+    version: u32,
+}
+
 struct State {
+    _registry: wl_registry::WlRegistry,
     compositor: wl_compositor::WlCompositor,
     layer_shell: zwlr_layer_shell_v1::ZwlrLayerShellV1,
     shm: wl_shm::WlShm,
@@ -299,6 +283,7 @@ struct State {
     host: Option<wayland_client::backend::ObjectId>,
     inputs: Vec<UiInput>,
     xkb: Option<Xkb>,
+    keymap_received: bool,
     editing: bool,
     editing_host: Option<wayland_client::backend::ObjectId>,
     pending_frames: Vec<(
@@ -315,10 +300,6 @@ struct State {
 impl State {
     fn output_index(&self, global: u32) -> Option<usize> {
         self.outputs.iter().position(|o| o.global_name == global)
-    }
-
-    fn layer_index(&self, surface: &wayland_client::backend::ObjectId) -> Option<usize> {
-        self.layers.iter().position(|l| &l.surface.id() == surface)
     }
 
     fn live_output_rects(&self) -> Vec<(u32, Rect)> {
@@ -357,9 +338,18 @@ impl State {
                         .any(|layer| layer.output == output.global_name && layer.configured)
             })
             .collect();
+        let width_of = |output: &Output| {
+            self.layers
+                .iter()
+                .find(|layer| layer.output == output.global_name && layer.configured)
+                .map(|layer| layer.size.0)
+                .unwrap_or_else(|| output.logical_rect().map_or(0, |rect| rect.width))
+        };
         active.sort_by(|a, b| {
             let (ra, rb) = (a.logical_rect().unwrap(), b.logical_rect().unwrap());
-            (ra.x, ra.y, &a.name).cmp(&(rb.x, rb.y, &b.name))
+            let narrow_a = width_of(a) < super::layout::MAX_PILL_WIDTH;
+            let narrow_b = width_of(b) < super::layout::MAX_PILL_WIDTH;
+            (narrow_a, ra.x, ra.y, &a.name).cmp(&(narrow_b, rb.x, rb.y, &b.name))
         });
         active.into_iter().next()
     }
@@ -525,51 +515,16 @@ impl State {
         if output.output.version() >= 3 {
             output.output.release();
         }
+        self.mark_redraw();
         true
     }
 
     fn recompute_geometry(&mut self) -> bool {
         let mut changed = false;
-        let mut facts = Vec::new();
-        for (index, output) in self.outputs.iter_mut().enumerate() {
-            let Some(logical) = output.logical_rect() else {
-                if output.native_bounds.take().is_some() {
-                    changed = true;
-                }
-                continue;
-            };
-            let Some(native) = output.native_size() else {
-                if output.native_bounds.take().is_some() {
-                    changed = true;
-                }
-                continue;
-            };
-            let sx = f64::from(native.0) / f64::from(logical.width);
-            let sy = f64::from(native.1) / f64::from(logical.height);
-            let scale = (sx + sy) / 2.0;
-            if !scale.is_finite() || scale <= 0.0 || (sx - sy).abs() > 0.1 {
-                if output.native_bounds.take().is_some() {
-                    changed = true;
-                }
-                continue;
-            }
-            output.scale = scale;
-            facts.push(Fact {
-                index,
-                name: output.name.clone(),
-                logical,
-                native,
-                scale,
-            });
-        }
-        let placed = place_native_bounds(&facts);
-        for (index, output) in self.outputs.iter_mut().enumerate() {
-            let next = placed
-                .iter()
-                .find(|(i, _)| *i == index)
-                .map(|(_, rect)| *rect);
-            if output.native_bounds != next {
-                output.native_bounds = next;
+        for output in &mut self.outputs {
+            let next = output.logical_rect();
+            if output.logical_bounds != next {
+                output.logical_bounds = next;
                 changed = true;
             }
         }
@@ -643,58 +598,12 @@ impl State {
     }
 }
 
-struct Fact {
-    index: usize,
-    name: String,
-    logical: Rect,
-    native: (u32, u32),
-    scale: f64,
-}
-
-fn place_native_bounds(facts: &[Fact]) -> Vec<(usize, Rect)> {
-    if facts.is_empty() {
-        return Vec::new();
-    }
-    let left = facts.iter().map(|f| f.logical.x).min().unwrap();
-    let top = facts.iter().map(|f| f.logical.y).min().unwrap();
-    let mut peak_x = 0.0_f64;
-    let mut peak_y = 0.0_f64;
-    for fact in facts {
-        peak_x = peak_x
-            .max(fact.scale)
-            .max(f64::from(fact.native.0) / f64::from(fact.logical.width));
-        peak_y = peak_y
-            .max(fact.scale)
-            .max(f64::from(fact.native.1) / f64::from(fact.logical.height));
-    }
-    let mut ordered: Vec<&Fact> = facts.iter().collect();
-    ordered.sort_by(|a, b| {
-        (a.logical.x, a.logical.y, &a.name).cmp(&(b.logical.x, b.logical.y, &b.name))
-    });
-    ordered
-        .into_iter()
-        .map(|fact| {
-            let x = ((i64::from(fact.logical.x) - i64::from(left)) as f64 * peak_x).ceil() as i32;
-            let y = ((i64::from(fact.logical.y) - i64::from(top)) as f64 * peak_y).ceil() as i32;
-            (
-                fact.index,
-                Rect {
-                    x,
-                    y,
-                    width: fact.native.0,
-                    height: fact.native.1,
-                },
-            )
-        })
-        .collect()
-}
-
-impl Dispatch<wl_registry::WlRegistry, GlobalListContents> for State {
+impl Dispatch<wl_registry::WlRegistry, ()> for State {
     fn event(
         state: &mut Self,
         registry: &wl_registry::WlRegistry,
         event: wl_registry::Event,
-        _: &GlobalListContents,
+        _: &(),
         _: &Connection,
         qh: &QueueHandle<Self>,
     ) {
@@ -704,6 +613,9 @@ impl Dispatch<wl_registry::WlRegistry, GlobalListContents> for State {
                 interface,
                 version,
             } if interface == "wl_output" => {
+                if state.output_index(name).is_some() {
+                    return;
+                }
                 let output: wl_output::WlOutput = registry.bind(name, version.min(4), qh, ());
                 let xdg = state.xdg_output_manager.get_xdg_output(&output, qh, ());
                 state.outputs.push(Output {
@@ -713,11 +625,7 @@ impl Dispatch<wl_registry::WlRegistry, GlobalListContents> for State {
                     name: format!("output-{name}"),
                     position: None,
                     logical_size: None,
-                    mode: None,
-                    quarter_turn: false,
-                    integer_scale: 1,
-                    scale: 1.0,
-                    native_bounds: None,
+                    logical_bounds: None,
                 });
             }
             wl_registry::Event::GlobalRemove { name } if state.remove_output(name) => {
@@ -752,42 +660,12 @@ impl Dispatch<wl_output::WlOutput, ()> for State {
         else {
             return;
         };
-        match event {
-            wl_output::Event::Geometry {
-                transform: WEnum::Value(transform),
-                ..
-            } => {
-                output.quarter_turn = matches!(
-                    transform,
-                    wl_output::Transform::_90
-                        | wl_output::Transform::_270
-                        | wl_output::Transform::Flipped90
-                        | wl_output::Transform::Flipped270
-                );
-            }
-            wl_output::Event::Mode {
-                flags,
-                width,
-                height,
-                ..
-            } => {
-                if let WEnum::Value(flags) = flags
-                    && flags.contains(wl_output::Mode::Current)
-                    && width > 0
-                    && height > 0
-                {
-                    output.mode = Some((width as u32, height as u32));
-                }
-            }
-            wl_output::Event::Scale { factor } => {
-                output.integer_scale = factor.max(1);
-            }
-            wl_output::Event::Name { name } if !name.is_empty() => {
-                output.name = name;
-            }
-            _ => {}
+        if let wl_output::Event::Name { name } = event
+            && !name.is_empty()
+        {
+            output.name = name;
+            state.sync_outputs(qh);
         }
-        state.sync_outputs(qh);
     }
 }
 
@@ -1018,20 +896,7 @@ impl Dispatch<wl_pointer::WlPointer, ()> for State {
                 if &displayed.host != surface {
                     return;
                 }
-                let Some(layer_index) = state.layer_index(surface) else {
-                    return;
-                };
-                let Some(output) = state
-                    .outputs
-                    .iter()
-                    .find(|o| o.global_name == state.layers[layer_index].output)
-                else {
-                    return;
-                };
-                let Some((ox, oy)) = output.position else {
-                    return;
-                };
-                let (lx, ly) = pill_click_position((ox, oy), (x, y), displayed.bounds);
+                let (lx, ly) = pill_click_position((x, y), displayed.pill_local);
                 state.inputs.push(UiInput::Click {
                     x: lx,
                     y: ly,
@@ -1054,6 +919,7 @@ impl Dispatch<wl_keyboard::WlKeyboard, ()> for State {
     ) {
         match event {
             wl_keyboard::Event::Keymap { format, fd, size } => {
+                state.keymap_received = true;
                 let mut usable = false;
                 if matches!(format, WEnum::Value(wl_keyboard::KeymapFormat::XkbV1)) {
                     if let Some(size) = usize::try_from(size).ok().filter(|size| *size <= 1 << 22) {
@@ -1145,12 +1011,121 @@ struct PreparedAttach {
     height: u32,
 }
 
+struct InitState {
+    globals: Vec<RegistryGlobal>,
+    synced: bool,
+}
+
+impl Dispatch<wl_registry::WlRegistry, ()> for InitState {
+    fn event(
+        state: &mut Self,
+        _: &wl_registry::WlRegistry,
+        event: wl_registry::Event,
+        _: &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        match event {
+            wl_registry::Event::Global {
+                name,
+                interface,
+                version,
+            } => state.globals.push(RegistryGlobal {
+                name,
+                interface,
+                version,
+            }),
+            wl_registry::Event::GlobalRemove { name } => {
+                state.globals.retain(|global| global.name != name);
+            }
+            _ => {}
+        }
+    }
+}
+
+impl Dispatch<wl_callback::WlCallback, ()> for InitState {
+    fn event(
+        state: &mut Self,
+        _: &wl_callback::WlCallback,
+        event: wl_callback::Event,
+        _: &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        if matches!(event, wl_callback::Event::Done { .. }) {
+            state.synced = true;
+        }
+    }
+}
+
+fn discover_globals_within(
+    conn: &Connection,
+    timeout: Duration,
+) -> Result<Vec<RegistryGlobal>, OverlayError> {
+    let mut queue = conn.new_event_queue::<InitState>();
+    let qh = queue.handle();
+    let _registry = conn.display().get_registry(&qh, ());
+    let _callback = conn.display().sync(&qh, ());
+    let mut state = InitState {
+        globals: Vec::new(),
+        synced: false,
+    };
+    let deadline = Instant::now() + timeout;
+    loop {
+        queue
+            .dispatch_pending(&mut state)
+            .map_err(|e| unavailable(format!("Wayland registry: {e}")))?;
+        if state.synced {
+            return Ok(state.globals);
+        }
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return Err(unavailable("Wayland registry sync timed out"));
+        }
+        conn.flush()
+            .map_err(|e| unavailable(format!("Wayland registry: {e}")))?;
+        if let Some(guard) = conn.prepare_read() {
+            let mut pollfd = libc::pollfd {
+                fd: guard.connection_fd().as_raw_fd(),
+                events: libc::POLLIN,
+                revents: 0,
+            };
+            let millis = remaining.as_millis().clamp(1, i32::MAX as u128) as i32;
+            // SAFETY: pollfd is a valid single-entry array for the duration of
+            // the call; the fd belongs to the read guard and remains open.
+            let ready = unsafe { libc::poll(&mut pollfd, 1, millis) };
+            if ready < 0 {
+                let error = std::io::Error::last_os_error();
+                if error.kind() == std::io::ErrorKind::Interrupted {
+                    continue;
+                }
+                return Err(unavailable(format!("Wayland registry poll: {error}")));
+            }
+            if ready == 0 {
+                continue;
+            }
+            match guard.read() {
+                Ok(_) => {}
+                Err(wayland_client::backend::WaylandError::Io(error))
+                    if matches!(
+                        error.kind(),
+                        std::io::ErrorKind::WouldBlock | std::io::ErrorKind::Interrupted
+                    ) => {}
+                Err(error) => return Err(unavailable(format!("Wayland registry read: {error}"))),
+            }
+        } else {
+            std::thread::yield_now();
+        }
+    }
+}
+
 pub(super) struct Windows {
     conn: Connection,
     queue: EventQueue<State>,
     qh: QueueHandle<State>,
     state: State,
     visible: bool,
+    uncertain: bool,
     #[cfg(test)]
     fail_buffer_after: Option<usize>,
 }
@@ -1163,30 +1138,55 @@ impl Windows {
     }
 
     fn with_connection(conn: Connection) -> Result<Self, OverlayError> {
-        let (globals, queue) = registry_queue_init::<State>(&conn)
-            .map_err(|e| unavailable(format!("Wayland registry: {e}")))?;
+        let globals = discover_globals_within(&conn, INIT_TIMEOUT)?;
+        let queue = conn.new_event_queue::<State>();
         let qh = queue.handle();
-        let compositor: wl_compositor::WlCompositor = globals
-            .bind(&qh, 4..=4, ())
-            .map_err(|e| unavailable(format!("wl_compositor v4: {e}")))?;
-        let layer_shell: zwlr_layer_shell_v1::ZwlrLayerShellV1 = globals
-            .bind(&qh, 1..=4, ())
-            .map_err(|e| unavailable(format!("wlr-layer-shell: {e}")))?;
-        let shm: wl_shm::WlShm = globals
-            .bind(&qh, 1..=1, ())
-            .map_err(|e| unavailable(format!("wl_shm: {e}")))?;
-        let xdg_output_manager: zxdg_output_manager_v1::ZxdgOutputManagerV1 = globals
-            .bind(&qh, 1..=3, ())
-            .map_err(|e| unavailable(format!("zxdg_output_manager_v1: {e}")))?;
+        let registry = conn.display().get_registry(&qh, ());
+        let global = |interface: &str| -> Result<&RegistryGlobal, OverlayError> {
+            globals
+                .iter()
+                .find(|global| global.interface == interface)
+                .ok_or_else(|| {
+                    unavailable(format!("Wayland compositor does not provide {interface}"))
+                })
+        };
+        let compositor_global = global("wl_compositor")?;
+        if compositor_global.version < 4 {
+            return Err(unavailable(format!(
+                "wl_compositor v4: compositor advertises version {}",
+                compositor_global.version
+            )));
+        }
+        let compositor: wl_compositor::WlCompositor =
+            registry.bind(compositor_global.name, 4, &qh, ());
+        let layer_global = global("zwlr_layer_shell_v1")?;
+        if layer_global.version < 1 {
+            return Err(unavailable(
+                "wlr-layer-shell: compositor version is too old",
+            ));
+        }
+        let layer_shell: zwlr_layer_shell_v1::ZwlrLayerShellV1 =
+            registry.bind(layer_global.name, layer_global.version.clamp(1, 4), &qh, ());
+        let shm_global = global("wl_shm")?;
+        if shm_global.version < 1 {
+            return Err(unavailable("wl_shm: compositor version is too old"));
+        }
+        let shm: wl_shm::WlShm = registry.bind(shm_global.name, 1, &qh, ());
+        let xdg_global = global("zxdg_output_manager_v1")?;
+        if xdg_global.version < 1 {
+            return Err(unavailable(
+                "zxdg_output_manager_v1: compositor version is too old",
+            ));
+        }
+        let xdg_output_manager: zxdg_output_manager_v1::ZxdgOutputManagerV1 =
+            registry.bind(xdg_global.name, xdg_global.version.min(3), &qh, ());
         let mut outputs = Vec::new();
-        for global in globals.contents().clone_list() {
-            if global.interface != "wl_output" {
-                continue;
-            }
+        for global in globals
+            .iter()
+            .filter(|global| global.interface == "wl_output")
+        {
             let output: wl_output::WlOutput =
-                globals
-                    .registry()
-                    .bind(global.name, global.version.min(4), &qh, ());
+                registry.bind(global.name, global.version.clamp(1, 4), &qh, ());
             let xdg = xdg_output_manager.get_xdg_output(&output, &qh, ());
             outputs.push(Output {
                 global_name: global.name,
@@ -1195,19 +1195,21 @@ impl Windows {
                 name: format!("output-{}", global.name),
                 position: None,
                 logical_size: None,
-                mode: None,
-                quarter_turn: false,
-                integer_scale: 1,
-                scale: 1.0,
-                native_bounds: None,
+                logical_bounds: None,
             });
         }
         if outputs.is_empty() {
             return Err(unavailable("no Wayland outputs"));
         }
-        let seat = globals.bind(&qh, 3..=5, ()).ok();
+        let seat = globals
+            .iter()
+            .find(|global| global.interface == "wl_seat" && global.version >= 3)
+            .map(|global| {
+                registry.bind::<wl_seat::WlSeat, (), _>(global.name, global.version.min(5), &qh, ())
+            });
         let xkb = Xkb::new();
         let state = State {
+            _registry: registry,
             compositor,
             layer_shell,
             shm,
@@ -1223,6 +1225,7 @@ impl Windows {
             host: None,
             inputs: Vec::new(),
             xkb,
+            keymap_received: false,
             editing: false,
             editing_host: None,
             pending_frames: Vec::new(),
@@ -1238,6 +1241,7 @@ impl Windows {
             qh,
             state,
             visible: false,
+            uncertain: false,
             #[cfg(test)]
             fail_buffer_after: None,
         };
@@ -1403,7 +1407,10 @@ impl Windows {
                     match guard.read() {
                         Ok(_) => {}
                         Err(wayland_client::backend::WaylandError::Io(error))
-                            if error.kind() == std::io::ErrorKind::WouldBlock => {}
+                            if matches!(
+                                error.kind(),
+                                std::io::ErrorKind::WouldBlock | std::io::ErrorKind::Interrupted
+                            ) => {}
                         Err(error) => {
                             return Err(backend(format!("Wayland overlay read: {error}")));
                         }
@@ -1603,12 +1610,10 @@ fn compose_bgra(
     out
 }
 
-fn pill_click_position(output: (i32, i32), pointer: (f64, f64), pill: Rect) -> (i32, i32) {
-    let global_x = f64::from(output.0) + pointer.0;
-    let global_y = f64::from(output.1) + pointer.1;
+fn pill_click_position(pointer: (f64, f64), pill_local: (i32, i32)) -> (i32, i32) {
     (
-        (global_x - f64::from(pill.x)).floor() as i32,
-        (global_y - f64::from(pill.y)).floor() as i32,
+        (pointer.0 - f64::from(pill_local.0)).floor() as i32,
+        (pointer.1 - f64::from(pill_local.1)).floor() as i32,
     )
 }
 
@@ -1635,233 +1640,64 @@ fn pill_input_rect(
     Some((left - out.x, top - out.y, right - left, bottom - top))
 }
 
-#[derive(Clone, Debug)]
-struct OutputGeometry {
-    logical: Rect,
-    native_bounds: Rect,
-    scale: f64,
-}
-
-impl State {
-    fn geometries(&self) -> Vec<OutputGeometry> {
-        self.outputs
-            .iter()
-            .filter_map(|output| {
-                Some(OutputGeometry {
-                    logical: output.logical_rect()?,
-                    native_bounds: output.native_bounds?,
-                    scale: output.scale,
-                })
-            })
-            .collect()
-    }
-}
-
-#[derive(Clone, Copy)]
-struct MappedPoint {
-    x: f64,
-    y: f64,
-    scale_x: f64,
-    scale_y: f64,
-}
-
-fn map_native_pixel(
-    x: f64,
-    y: f64,
-    outputs: &[OutputGeometry],
-    fallback_scene: Rect,
-    workspace: Rect,
-) -> MappedPoint {
-    for output in outputs {
-        let native = output.native_bounds;
-        if x >= f64::from(native.x)
-            && x < f64::from(native.x + native.width as i32)
-            && y >= f64::from(native.y)
-            && y < f64::from(native.y + native.height as i32)
-        {
-            let sx = f64::from(native.width) / f64::from(output.logical.width);
-            let sy = f64::from(native.height) / f64::from(output.logical.height);
-            return MappedPoint {
-                x: f64::from(output.logical.x) + (x - f64::from(native.x)) / sx,
-                y: f64::from(output.logical.y) + (y - f64::from(native.y)) / sy,
-                scale_x: sx,
-                scale_y: sy,
-            };
-        }
-    }
-    let sx = f64::from(workspace.width) / f64::from(fallback_scene.width.max(1));
-    let sy = f64::from(workspace.height) / f64::from(fallback_scene.height.max(1));
-    MappedPoint {
-        x: f64::from(workspace.x) + (x - f64::from(fallback_scene.x)) * sx,
-        y: f64::from(workspace.y) + (y - f64::from(fallback_scene.y)) * sy,
-        scale_x: sx,
-        scale_y: sy,
-    }
-}
-
-fn normalized_in(workspace: Rect, x: f64, y: f64) -> NormPoint {
-    let x = (x - f64::from(workspace.x)) / f64::from(workspace.width.saturating_sub(1).max(1));
-    let y = (y - f64::from(workspace.y)) / f64::from(workspace.height.saturating_sub(1).max(1));
-    NormPoint {
-        x: x.clamp(0.0, 1.0),
-        y: y.clamp(0.0, 1.0),
-    }
-}
-
-fn map_scene_to_logical(
-    scene: &Scene,
-    workspace: Rect,
-    outputs: &[OutputGeometry],
-) -> Result<Scene, OverlayError> {
+fn map_scene_to_logical(scene: &Scene, workspace: Rect) -> Result<Scene, OverlayError> {
     if workspace.width == 0 || workspace.height == 0 {
         return Err(backend("Wayland logical workspace is empty"));
     }
-    let native_union = outputs.iter().map(|o| o.native_bounds).reduce(union);
-    let use_native = scene.bounds.width > 0
-        && scene.bounds.height > 0
-        && native_union.is_some_and(|native| {
-            scene.bounds == native
-                || outputs
-                    .iter()
-                    .any(|output| output.native_bounds == scene.bounds)
-        });
-    if !use_native {
-        let map_axis = |value: i32, start: i32, size: u32, to_start: i32, to_size: u32| {
-            if size <= 1 || to_size <= 1 {
-                to_start
-            } else {
-                to_start
-                    + ((i64::from(value - start) * i64::from(to_size - 1)
-                        + i64::from(size - 1) / 2)
-                        / i64::from(size - 1)) as i32
-            }
-        };
-        let shapes = scene
-            .shapes
-            .iter()
-            .map(|shape| match shape {
-                OverlayShape::Box { bounds } => {
-                    let x0 = map_axis(
-                        bounds.x,
-                        scene.bounds.x,
-                        scene.bounds.width,
-                        workspace.x,
-                        workspace.width,
-                    );
-                    let y0 = map_axis(
-                        bounds.y,
-                        scene.bounds.y,
-                        scene.bounds.height,
-                        workspace.y,
-                        workspace.height,
-                    );
-                    let x1 = map_axis(
-                        bounds.x + bounds.width as i32,
-                        scene.bounds.x,
-                        scene.bounds.width,
-                        workspace.x,
-                        workspace.width,
-                    );
-                    let y1 = map_axis(
-                        bounds.y + bounds.height as i32,
-                        scene.bounds.y,
-                        scene.bounds.height,
-                        workspace.y,
-                        workspace.height,
-                    );
-                    OverlayShape::Box {
-                        bounds: Rect {
-                            x: x0,
-                            y: y0,
-                            width: (x1 - x0).max(1) as u32,
-                            height: (y1 - y0).max(1) as u32,
-                        },
-                    }
-                }
-                other => other.clone(),
-            })
-            .collect();
-        return Ok(Scene {
-            bounds: workspace,
-            shapes,
-            ..scene.clone()
-        });
-    }
-    let map_point = |p: NormPoint| -> Result<NormPoint, OverlayError> {
-        p.to_pixel(scene.bounds)
-            .map_err(|e| OverlayError::Backend(e.to_string()))
-            .map(|(x, y)| {
-                let mapped =
-                    map_native_pixel(f64::from(x), f64::from(y), outputs, scene.bounds, workspace);
-                normalized_in(workspace, mapped.x, mapped.y)
-            })
+    let map_axis = |value: i32, start: i32, size: u32, to_start: i32, to_size: u32| {
+        if size <= 1 || to_size <= 1 {
+            to_start
+        } else {
+            to_start
+                + ((i64::from(value - start) * i64::from(to_size - 1) + i64::from(size - 1) / 2)
+                    / i64::from(size - 1)) as i32
+        }
     };
-    let mut shapes = Vec::with_capacity(scene.shapes.len());
-    for shape in &scene.shapes {
-        shapes.push(match shape {
-            OverlayShape::Circle { center, radius_px } => {
-                let mapped = map_point(*center)?;
-                let (x, y) = center
-                    .to_pixel(scene.bounds)
-                    .map_err(|e| OverlayError::Backend(e.to_string()))?;
-                let scale = outputs
-                    .iter()
-                    .find(|o| {
-                        let b = o.native_bounds;
-                        x >= b.x
-                            && y >= b.y
-                            && x < b.x + b.width as i32
-                            && y < b.y + b.height as i32
-                    })
-                    .map_or(1.0, |o| o.scale);
-                OverlayShape::Circle {
-                    center: mapped,
-                    radius_px: (*radius_px / scale).max(1.0),
-                }
-            }
+    let shapes = scene
+        .shapes
+        .iter()
+        .map(|shape| match shape {
             OverlayShape::Box { bounds } => {
-                let start = map_native_pixel(
-                    f64::from(bounds.x),
-                    f64::from(bounds.y),
-                    outputs,
-                    scene.bounds,
-                    workspace,
+                let x0 = map_axis(
+                    bounds.x,
+                    scene.bounds.x,
+                    scene.bounds.width,
+                    workspace.x,
+                    workspace.width,
                 );
-                let end = if bounds.width > 0 && bounds.height > 0 {
-                    let last = map_native_pixel(
-                        f64::from(bounds.x + bounds.width as i32 - 1),
-                        f64::from(bounds.y + bounds.height as i32 - 1),
-                        outputs,
-                        scene.bounds,
-                        workspace,
-                    );
-                    (last.x + 1.0 / last.scale_x, last.y + 1.0 / last.scale_y)
-                } else {
-                    (start.x, start.y)
-                };
+                let y0 = map_axis(
+                    bounds.y,
+                    scene.bounds.y,
+                    scene.bounds.height,
+                    workspace.y,
+                    workspace.height,
+                );
+                let x1 = map_axis(
+                    bounds.x + bounds.width as i32,
+                    scene.bounds.x,
+                    scene.bounds.width,
+                    workspace.x,
+                    workspace.width,
+                );
+                let y1 = map_axis(
+                    bounds.y + bounds.height as i32,
+                    scene.bounds.y,
+                    scene.bounds.height,
+                    workspace.y,
+                    workspace.height,
+                );
                 OverlayShape::Box {
                     bounds: Rect {
-                        x: start.x.round() as i32,
-                        y: start.y.round() as i32,
-                        width: ((end.0 - start.x).round() as i64)
-                            .clamp(1, i64::from(workspace.width))
-                            as u32,
-                        height: ((end.1 - start.y).round() as i64)
-                            .clamp(1, i64::from(workspace.height))
-                            as u32,
+                        x: x0,
+                        y: y0,
+                        width: (x1 - x0).max(1) as u32,
+                        height: (y1 - y0).max(1) as u32,
                     },
                 }
             }
-            OverlayShape::Arrow { from, to } => OverlayShape::Arrow {
-                from: map_point(*from)?,
-                to: map_point(*to)?,
-            },
-            OverlayShape::Label { at, text } => OverlayShape::Label {
-                at: map_point(*at)?,
-                text: text.clone(),
-            },
-        });
-    }
+            other => other.clone(),
+        })
+        .collect();
     Ok(Scene {
         bounds: workspace,
         shapes,
@@ -1872,6 +1708,14 @@ fn map_scene_to_logical(
 impl Surfaces for Windows {
     fn workspace(&self) -> Result<Rect, OverlayError> {
         self.state.workspace()
+    }
+
+    fn is_visible(&self) -> bool {
+        self.visible && !self.uncertain
+    }
+
+    fn ready(&self) -> bool {
+        self.state.workspace().is_ok()
     }
 
     fn pill_dock(&self) -> Result<Rect, OverlayError> {
@@ -1887,7 +1731,7 @@ impl Surfaces for Windows {
 
     fn map_scene(&self, scene: &Scene) -> Result<Scene, OverlayError> {
         let workspace = self.state.workspace()?;
-        map_scene_to_logical(scene, workspace, &self.state.geometries())
+        map_scene_to_logical(scene, workspace)
     }
 
     fn draw(
@@ -1924,10 +1768,12 @@ impl Surfaces for Windows {
                 },
             ));
         }
-        let host = rects
+        let host_match = rects
             .iter()
             .max_by_key(|(_, rect)| intersection_area(*rect, pill_bounds))
-            .map(|(index, _)| *index);
+            .map(|(index, rect)| (*index, *rect));
+        let host = host_match.map(|(index, _)| index);
+        let host_rect = host_match.map(|(_, rect)| rect);
         let host_surface = host.map(|index| self.state.layers[index].surface.id());
         let previous_host = self.state.host.clone();
         let host_changed = previous_host != host_surface;
@@ -2007,10 +1853,12 @@ impl Surfaces for Windows {
         for item in prepared {
             item.region.destroy();
         }
-        if let Some(host_surface) = host_surface.filter(|_| host_updated) {
+        if let Some(host_surface) = host_surface.filter(|_| host_updated)
+            && let Some(host_rect) = host_rect
+        {
             let desired = Displayed {
                 host: host_surface.clone(),
-                bounds: pill_bounds,
+                pill_local: (pill_bounds.x - host_rect.x, pill_bounds.y - host_rect.y),
                 revision,
             };
             self.state.desired_display = Some(desired);
@@ -2026,74 +1874,105 @@ impl Surfaces for Windows {
         } else {
             self.state.needs_redraw = true;
         }
-        if self.state.update_editing_focus() {
-            let _ = self.roundtrip_or_sync();
+        if self.state.update_editing_focus()
+            && let Err(error) = self.roundtrip_or_sync()
+        {
+            self.state.editing = false;
+            if self.state.release_editing_host() {
+                let _ = self.roundtrip_or_sync();
+            }
+            return Err(error);
         }
         Ok(())
     }
 
     fn set_visible(&mut self, visible: bool) -> Result<(), OverlayError> {
-        if self.visible == visible {
-            return Ok(());
-        }
         if visible {
+            if self.visible && !self.uncertain {
+                return Ok(());
+            }
             self.attach_cached_frames()?;
-            if !self.state.layers.is_empty() {
-                self.roundtrip_or_sync()?;
-            }
-            self.visible = true;
-            self.state.displayed = self.state.desired_display.clone();
-        } else {
-            let active: Vec<(usize, u32, u32)> = self
-                .state
-                .layers
-                .iter()
-                .enumerate()
-                .filter_map(|(index, layer)| {
-                    (layer.configured && layer.size.0 > 0 && layer.size.1 > 0).then_some((
-                        index,
-                        layer.size.0,
-                        layer.size.1,
-                    ))
-                })
-                .collect();
-            let mut prepared = Vec::with_capacity(active.len());
-            for (index, width, height) in active {
-                match self.prepare_attach(index, None, width, height, None) {
-                    Ok(item) => prepared.push(item),
-                    Err(error) => {
-                        self.discard_prepared(prepared);
-                        return Err(error);
-                    }
-                }
-            }
-            let mut callbacks = Vec::with_capacity(prepared.len());
-            for item in &prepared {
-                let surface = self.state.layers[item.index].surface.clone();
-                let callback = surface.frame(&self.qh, ());
-                callbacks.push((surface.id(), callback.id()));
-                self.commit_prepared(item);
-            }
-            self.state.pending_frames.extend(callbacks);
-            for item in prepared {
-                item.region.destroy();
-            }
-            if let Err(error) = self.wait_for_frames(HIDE_FRAME_TIMEOUT) {
-                if let Err(restore) = self.attach_cached_frames() {
-                    self.visible = false;
-                    self.state.displayed = None;
-                    self.state.mark_redraw();
-                    return Err(backend(format!(
-                        "{error}; restoring the overlay failed: {restore}"
-                    )));
-                }
-                let _ = self.roundtrip_or_sync();
-                self.state.displayed = self.state.desired_display.clone();
+            if !self.state.layers.is_empty()
+                && let Err(error) = self.roundtrip_or_sync()
+            {
+                // Visible buffers were already committed; visibility is now
+                // uncertain until a later show can confirm a sync.
+                self.visible = false;
+                self.uncertain = true;
+                self.state.displayed = None;
                 return Err(error);
             }
-            self.visible = false;
-            self.state.displayed = None;
+            self.visible = true;
+            self.uncertain = false;
+            self.state.displayed = self.state.desired_display.clone();
+            return Ok(());
         }
+        if !self.visible && !self.uncertain {
+            return Ok(());
+        }
+        let active: Vec<(usize, u32, u32)> = self
+            .state
+            .layers
+            .iter()
+            .enumerate()
+            .filter_map(|(index, layer)| {
+                (layer.configured && layer.size.0 > 0 && layer.size.1 > 0).then_some((
+                    index,
+                    layer.size.0,
+                    layer.size.1,
+                ))
+            })
+            .collect();
+        let mut prepared = Vec::with_capacity(active.len());
+        for (index, width, height) in active {
+            match self.prepare_attach(index, None, width, height, None) {
+                Ok(item) => prepared.push(item),
+                Err(error) => {
+                    self.discard_prepared(prepared);
+                    return Err(error);
+                }
+            }
+        }
+        let mut callbacks = Vec::with_capacity(prepared.len());
+        for item in &prepared {
+            let surface = self.state.layers[item.index].surface.clone();
+            let callback = surface.frame(&self.qh, ());
+            callbacks.push((surface.id(), callback.id()));
+            self.commit_prepared(item);
+        }
+        self.state.pending_frames.extend(callbacks);
+        for item in prepared {
+            item.region.destroy();
+        }
+        if let Err(error) = self.wait_for_frames(HIDE_FRAME_TIMEOUT) {
+            if let Err(restore) = self.attach_cached_frames() {
+                self.visible = false;
+                self.uncertain = true;
+                self.state.displayed = None;
+                self.state.mark_redraw();
+                return Err(backend(format!(
+                    "{error}; restoring the overlay failed: {restore}"
+                )));
+            }
+            if !self.state.layers.is_empty()
+                && let Err(sync) = self.roundtrip_or_sync()
+            {
+                self.visible = false;
+                self.uncertain = true;
+                self.state.displayed = None;
+                self.state.mark_redraw();
+                return Err(backend(format!(
+                    "{error}; restoring the overlay failed: {sync}"
+                )));
+            }
+            self.visible = true;
+            self.uncertain = false;
+            self.state.displayed = self.state.desired_display.clone();
+            return Err(error);
+        }
+        self.visible = false;
+        self.uncertain = false;
+        self.state.displayed = None;
         Ok(())
     }
 
@@ -2115,8 +1994,15 @@ impl Surfaces for Windows {
             }
             self.state.editing = true;
             let changed = self.state.update_editing_focus();
-            if changed {
-                self.roundtrip_or_sync()?;
+            if changed && let Err(error) = self.roundtrip_or_sync() {
+                self.state.editing = false;
+                let released = self.state.release_editing_host();
+                if released && let Err(rollback) = self.roundtrip_or_sync() {
+                    return Err(backend(format!(
+                        "{error}; releasing keyboard focus failed: {rollback}"
+                    )));
+                }
+                return Err(error);
             }
         } else {
             if !self.state.editing && self.state.editing_host.is_none() {
@@ -2137,7 +2023,10 @@ impl Surfaces for Windows {
             match guard.read() {
                 Ok(_) => {}
                 Err(wayland_client::backend::WaylandError::Io(error))
-                    if error.kind() == std::io::ErrorKind::WouldBlock => {}
+                    if matches!(
+                        error.kind(),
+                        std::io::ErrorKind::WouldBlock | std::io::ErrorKind::Interrupted
+                    ) => {}
                 Err(error) => return Err(backend(format!("Wayland overlay read: {error}"))),
             }
         }
