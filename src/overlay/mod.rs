@@ -28,7 +28,6 @@ pub use render::RenderedScene;
 /// The HUD for this machine. On Linux it follows the same session decision as
 /// the desktop backend, so the two can never disagree about which display
 /// server they are on.
-#[cfg(target_os = "linux")]
 pub fn platform_overlay() -> Result<std::sync::Arc<dyn Overlay>, OverlayError> {
     platform_overlay_with_top_offset(DEFAULT_TOP_OFFSET)
 }
@@ -76,6 +75,7 @@ pub fn platform_overlay_with_top_offset(
         )?))
     }
 }
+
 /// True when DeskDive will drive native Wayland. A Wayland desktop driven
 /// through XWayland uses the X11 HUD like any X11 session.
 #[cfg(all(target_os = "linux", any(test, feature = "wayland")))]
@@ -194,7 +194,9 @@ impl X11Overlay {
     }
 
     pub fn with_top_offset(top_offset: u32) -> Result<Self, OverlayError> {
-        Ok(Self(native::NativeOverlay::x11_with_top_offset(top_offset)?))
+        Ok(Self(native::NativeOverlay::x11_with_top_offset(
+            top_offset,
+        )?))
     }
 }
 

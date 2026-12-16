@@ -1224,7 +1224,7 @@ fn pill_is_docked_to_one_real_output_on_multi_monitor_layouts() {
             height: 1080
         }
     );
-    let host = windows.pill_workspace(workspace).unwrap();
+    let host = windows.state.pill_workspace(workspace);
     assert_eq!(
         host,
         Rect {
@@ -1262,7 +1262,7 @@ fn partial_hide_failure_does_not_commit_half_the_outputs() {
     let workspace = windows.workspace().unwrap();
     let layout = PillLayout::new(
         &scene(PillState::Running, workspace),
-        windows.pill_workspace(workspace).unwrap(),
+        windows.state.pill_workspace(workspace),
     );
     present_visible(&mut windows, workspace, layout.bounds, 1);
     assert!(windows.visible);
@@ -1349,7 +1349,7 @@ fn hotplug_adds_a_layer_and_requests_full_redraw() {
     );
     let layout = PillLayout::new(
         &scene(PillState::Running, workspace),
-        windows.pill_workspace(workspace).unwrap(),
+        windows.state.pill_workspace(workspace),
     );
     present_visible(&mut windows, workspace, layout.bounds, 2);
     let log = compositor.log();
@@ -1376,7 +1376,7 @@ fn removing_the_host_output_moves_the_pill_to_the_remaining_output() {
     let workspace = windows.workspace().unwrap();
     let layout = PillLayout::new(
         &scene(PillState::Running, workspace),
-        windows.pill_workspace(workspace).unwrap(),
+        windows.state.pill_workspace(workspace),
     );
     present_visible(&mut windows, workspace, layout.bounds, 1);
     let old_host = windows.state.host.clone().unwrap();
@@ -1412,7 +1412,7 @@ fn removing_the_host_output_moves_the_pill_to_the_remaining_output() {
             height: 200
         }
     );
-    let host_space = windows.pill_workspace(workspace).unwrap();
+    let host_space = windows.state.pill_workspace(workspace);
     assert_eq!(host_space, workspace);
     let layout = PillLayout::new(&scene(PillState::Running, workspace), host_space);
     present_visible(&mut windows, workspace, layout.bounds, 2);
@@ -1446,7 +1446,7 @@ fn rearranging_outputs_moves_host_and_editing_focus() {
     let workspace = windows.workspace().unwrap();
     let layout = PillLayout::new(
         &scene(PillState::Editing, workspace),
-        windows.pill_workspace(workspace).unwrap(),
+        windows.state.pill_workspace(workspace),
     );
     present_visible(&mut windows, workspace, layout.bounds, 1);
     windows.set_editing(true).unwrap();
@@ -1489,7 +1489,7 @@ fn rearranging_outputs_moves_host_and_editing_focus() {
             && windows.state.layers.iter().all(|layer| layer.configured)
     });
     let workspace = windows.workspace().unwrap();
-    let host_space = windows.pill_workspace(workspace).unwrap();
+    let host_space = windows.state.pill_workspace(workspace);
     assert_eq!(
         host_space,
         Rect {
@@ -1578,7 +1578,7 @@ fn resize_without_workspace_change_does_not_zero_fill_canvas() {
     assert_eq!(workspace.width, 700);
     let layout = PillLayout::new(
         &scene(PillState::Running, workspace),
-        windows.pill_workspace(workspace).unwrap(),
+        windows.state.pill_workspace(workspace),
     );
     present_visible(&mut windows, workspace, layout.bounds, 1);
     let _ = windows.take_full_redraw();
@@ -1674,7 +1674,7 @@ fn closed_layer_drops_focus_and_workspace_moves_to_remaining_output() {
     let workspace = windows.workspace().unwrap();
     let layout = PillLayout::new(
         &scene(PillState::Editing, workspace),
-        windows.pill_workspace(workspace).unwrap(),
+        windows.state.pill_workspace(workspace),
     );
     present_visible(&mut windows, workspace, layout.bounds, 1);
     if editing_supported {
@@ -2093,7 +2093,7 @@ fn output_translation_redraws_and_keeps_pointer_mapping_local() {
     });
     let workspace = windows.workspace().unwrap();
     assert_eq!(workspace.x, 84);
-    let host_space = windows.pill_workspace(workspace).unwrap();
+    let host_space = windows.state.pill_workspace(workspace);
     let layout = PillLayout::new(&scene(PillState::Paused, workspace), host_space);
     present_visible(&mut windows, workspace, layout.bounds, 1);
     assert!(windows.take_full_redraw());
@@ -2162,7 +2162,7 @@ fn removing_an_equal_output_forces_a_redraw() {
     let workspace = windows.workspace().unwrap();
     let layout = PillLayout::new(
         &scene(PillState::Running, workspace),
-        windows.pill_workspace(workspace).unwrap(),
+        windows.state.pill_workspace(workspace),
     );
     present_visible(&mut windows, workspace, layout.bounds, 1);
     let _ = windows.take_full_redraw();
@@ -2233,7 +2233,7 @@ fn pill_anchor_prefers_a_wide_output_over_a_narrow_panel() {
     let windows = compositor.windows().unwrap();
     let workspace = windows.workspace().unwrap();
     assert_eq!(
-        windows.pill_workspace(workspace).unwrap(),
+        windows.state.pill_workspace(workspace),
         Rect {
             x: 320,
             y: 0,

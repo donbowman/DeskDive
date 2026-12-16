@@ -165,7 +165,9 @@ fn extensions(report: &mut Report) {
 /// Wayland has no X11 extensions to probe, so it checks capture and the
 /// layer-shell HUD directly and says plainly which capabilities are missing.
 #[cfg(target_os = "linux")]
-async fn wayland_display(report: &mut Report) -> Result<(), super::Error> {
+async fn wayland_display(report: &mut Report, hud_top_offset: u32) -> Result<(), super::Error> {
+    #[cfg(not(feature = "wayland"))]
+    let _ = hud_top_offset;
     use deskdive::session::Session;
     #[cfg(feature = "wayland")]
     {
@@ -218,7 +220,7 @@ async fn wayland_display(report: &mut Report) -> Result<(), super::Error> {
     {
         use deskdive::overlay::{NativeOverlay, Overlay as _, PillState, Scene};
         let fix = "use a compositor with wlr-layer-shell (such as KDE Plasma or wlroots)";
-        match NativeOverlay::wayland() {
+        match NativeOverlay::wayland_with_top_offset(hud_top_offset) {
             Ok(overlay) => {
                 let result = async {
                     overlay
@@ -305,7 +307,7 @@ async fn display(report: &mut Report, hud_top_offset: u32) -> Result<(), super::
                     report.check("Display control", true, note, "");
                 }
                 if control.backend == Session::Wayland {
-                    return wayland_display(report).await;
+                    return wayland_display(report, hud_top_offset).await;
                 }
             }
         }

@@ -140,11 +140,6 @@ impl NativeOverlay {
     }
 
     #[cfg(target_os = "linux")]
-    pub(super) fn x11() -> ResultOf<Self> {
-        Self::x11_with_top_offset(DEFAULT_TOP_OFFSET)
-    }
-
-    #[cfg(target_os = "linux")]
     pub(super) fn x11_with_top_offset(top_offset: u32) -> ResultOf<Self> {
         Self::start(super::x11::Windows::new, top_offset)
     }
@@ -437,9 +432,9 @@ impl<S: Surfaces> Hud<S> {
                 .draw(None, &pill, workspace, layout.bounds, revision)?;
             layout
         } else {
-            let frame = self
-                .renderer
-                .render(&render_scene, workspace, dock, &self.command, top_offset)?;
+            let frame =
+                self.renderer
+                    .render(&render_scene, workspace, dock, &self.command, top_offset)?;
             self.windows.draw(
                 Some(&frame.canvas),
                 &frame.pill,
