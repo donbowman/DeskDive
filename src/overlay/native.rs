@@ -28,12 +28,22 @@ pub(super) trait Surfaces {
     fn pill_top_inset(&self) -> ResultOf<u32> {
         Ok(0)
     }
+    /// True when output geometry or configure state changed and the next
+    /// present must rebuild the full annotation canvas.
+    fn take_full_redraw(&mut self) -> bool {
+        false
+    }
+    /// Map the capture coordinate space in Scene onto the surface workspace.
+    fn map_scene(&self, scene: &Scene) -> ResultOf<Scene> {
+        Ok(scene.clone())
+    }
     fn draw(
         &mut self,
         canvas: Option<&Pixmap>,
         pill: &Pixmap,
         workspace: Rect,
         pill_bounds: Rect,
+        revision: u64,
     ) -> ResultOf<()>;
     fn set_visible(&mut self, visible: bool) -> ResultOf<()>;
     fn set_editing(&mut self, editing: bool) -> ResultOf<()>;
@@ -41,7 +51,11 @@ pub(super) trait Surfaces {
 }
 
 pub(super) enum UiInput {
-    Click(i32, i32),
+    Click {
+        x: i32,
+        y: i32,
+        revision: Option<u64>,
+    },
     Text(String),
     Backspace,
     Enter,
@@ -220,13 +234,22 @@ impl Overlay for NativeOverlay {
     }
 }
 
+struct LayoutSnapshot {
+    revision: u64,
+    layout: PillLayout,
+    state: PillState,
+}
+
 struct Hud<S> {
     windows: S,
     events: Events,
     renderer: Renderer,
     scene: Option<Scene>,
     workspace: Rect,
+    layout_workspace: Rect,
     layout: Option<PillLayout>,
+    layout_revision: u64,
+    previous: Option<LayoutSnapshot>,
     hidden: usize,
     editing: bool,
     command: String,
@@ -253,7 +276,15 @@ impl<S: Surfaces> Hud<S> {
                 width: 0,
                 height: 0,
             },
+            layout_workspace: Rect {
+                x: 0,
+                y: 0,
+                width: 0,
+                height: 0,
+            },
             layout: None,
+            layout_revision: 0,
+            previous: None,
             hidden: 0,
             editing: false,
             command: String::new(),
@@ -272,10 +303,16 @@ impl<S: Surfaces> Hud<S> {
                     return Ok(());
                 }
                 if self.hidden == 0 && self.scene.is_some() {
-                    if self.editing {
+                    let was_editing = self.editing;
+                    if was_editing {
                         self.windows.set_editing(false)?;
                     }
-                    self.windows.set_visible(false)?;
+                    if let Err(error) = self.windows.set_visible(false) {
+                        if was_editing {
+                            let _ = self.windows.set_editing(true);
+                        }
+                        return Err(error);
+                    }
                 }
                 self.hidden += 1;
                 Ok(())
@@ -299,29 +336,57 @@ impl<S: Surfaces> Hud<S> {
         let top_offset = self
             .top_offset
             .saturating_add(self.windows.pill_top_inset()?);
+        let layout_workspace = dock;
+        let full_redraw = self.windows.take_full_redraw();
+        let render_scene = self.windows.map_scene(&scene)?;
         let editing = scene.pill == PillState::Editing;
         if !editing {
             self.command.clear();
         }
-        let layout = if workspace == self.workspace
+        let old_revision = self.layout_revision;
+        let candidate = PillLayout::with_top_offset(&render_scene, layout_workspace, top_offset);
+        let same_layout = self
+            .scene
+            .as_ref()
+            .is_some_and(|old| old.pill == scene.pill)
+            && self.layout.as_ref().is_some_and(|old| *old == candidate);
+        let old_snapshot = self.layout.clone().and_then(|layout| {
+            self.scene.as_ref().map(|scene| LayoutSnapshot {
+                revision: old_revision,
+                layout,
+                state: scene.pill.clone(),
+            })
+        });
+        let revision = if same_layout {
+            old_revision
+        } else {
+            old_revision.wrapping_add(1).max(1)
+        };
+        let layout = if !full_redraw
+            && workspace == self.workspace
+            && layout_workspace == self.layout_workspace
             && self
                 .scene
                 .as_ref()
                 .is_some_and(|old| old.bounds == scene.bounds && old.shapes == scene.shapes)
         {
-            let layout = PillLayout::with_top_offset(&scene, dock, top_offset);
-            let pill = self.renderer.pill(&scene.pill, &layout, &self.command)?;
-            self.windows.draw(None, &pill, workspace, layout.bounds)?;
+            let layout = candidate;
+            let pill = self
+                .renderer
+                .pill(&render_scene.pill, &layout, &self.command)?;
+            self.windows
+                .draw(None, &pill, workspace, layout.bounds, revision)?;
             layout
         } else {
             let frame = self
                 .renderer
-                .render(&scene, workspace, dock, &self.command, top_offset)?;
+                .render(&render_scene, workspace, dock, &self.command, top_offset)?;
             self.windows.draw(
                 Some(&frame.canvas),
                 &frame.pill,
                 workspace,
                 frame.layout.bounds,
+                revision,
             )?;
             frame.layout
         };
@@ -341,6 +406,9 @@ impl<S: Surfaces> Hud<S> {
         self.countdown = scene.pill.countdown(Instant::now());
         self.editing = editing;
         self.workspace = workspace;
+        self.layout_workspace = layout_workspace;
+        self.layout_revision = revision;
+        self.previous = old_snapshot;
         self.layout = Some(layout);
         self.scene = Some(scene);
         Ok(())
@@ -391,17 +459,31 @@ impl<S: Surfaces> Hud<S> {
         {
             self.emit(OverlayEvent::CancelClicked(prompt.review_id))?;
         }
+        let mut needs_redraw = false;
         for input in inputs {
             match input {
                 UiInput::Redraw => {
-                    let scene = self.scene.clone().unwrap();
-                    self.present(scene)?;
+                    needs_redraw = true;
                 }
-                UiInput::Click(x, y) => {
-                    if let Some(event) = self
-                        .layout
-                        .as_ref()
-                        .and_then(|layout| layout.hit_test(&state, x, y, Instant::now()))
+                UiInput::Click { x, y, revision } => {
+                    let now = Instant::now();
+                    let event = match revision {
+                        None => self
+                            .layout
+                            .as_ref()
+                            .and_then(|layout| layout.hit_test(&state, x, y, now)),
+                        Some(revision) if revision == self.layout_revision => self
+                            .layout
+                            .as_ref()
+                            .and_then(|layout| layout.hit_test(&state, x, y, now)),
+                        Some(revision) => self
+                            .previous
+                            .as_ref()
+                            .filter(|old| old.revision == revision)
+                            .and_then(|old| old.layout.hit_test(&old.state, x, y, now))
+                            .filter(|event| *event == OverlayEvent::StopClicked),
+                    };
+                    if let Some(event) = event
                         && (self.hidden == 0 || event == OverlayEvent::StopClicked)
                     {
                         self.emit(event)?;
@@ -434,10 +516,20 @@ impl<S: Surfaces> Hud<S> {
                 _ => {}
             }
         }
+        if needs_redraw {
+            let scene = self.scene.clone().unwrap();
+            self.present(scene)?;
+            repaint = false;
+        }
         if repaint && let Some(layout) = &self.layout {
             let pill = self.renderer.pill(&state, layout, &self.command)?;
-            self.windows
-                .draw(None, &pill, self.workspace, layout.bounds)?;
+            self.windows.draw(
+                None,
+                &pill,
+                self.workspace,
+                layout.bounds,
+                self.layout_revision,
+            )?;
             self.countdown = countdown;
         }
         Ok(())

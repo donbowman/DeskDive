@@ -25,6 +25,8 @@ struct TestSurfaces {
     visible: bool,
     editing: bool,
     lost_target: bool,
+    fail_hide: bool,
+    full_redraw: bool,
     inputs: Vec<UiInput>,
     canvas_updates: usize,
     dock: Option<Rect>,
@@ -46,7 +48,17 @@ impl Surfaces for TestSurfaces {
     fn pill_top_inset(&self) -> ResultOf<u32> {
         Ok(self.pill_top_inset)
     }
-    fn draw(&mut self, canvas: Option<&Pixmap>, pill: &Pixmap, _: Rect, b: Rect) -> ResultOf<()> {
+    fn take_full_redraw(&mut self) -> bool {
+        std::mem::take(&mut self.full_redraw)
+    }
+    fn draw(
+        &mut self,
+        canvas: Option<&Pixmap>,
+        pill: &Pixmap,
+        _: Rect,
+        b: Rect,
+        _: u64,
+    ) -> ResultOf<()> {
         assert_eq!((pill.width(), pill.height()), (b.width, b.height));
         self.pill_bounds = Some(b);
         if let Some(canvas) = canvas {
@@ -56,6 +68,9 @@ impl Surfaces for TestSurfaces {
         Ok(())
     }
     fn set_visible(&mut self, visible: bool) -> ResultOf<()> {
+        if !visible && self.fail_hide {
+            return Err(OverlayError::Backend("hide failed".into()));
+        }
         self.visible = visible;
         Ok(())
     }
@@ -74,7 +89,11 @@ impl Surfaces for TestSurfaces {
 
 fn click(region: Option<Rect>) -> UiInput {
     let b = region.unwrap();
-    UiInput::Click(b.x + b.width as i32 / 2, b.y + b.height as i32 / 2)
+    UiInput::Click {
+        x: b.x + b.width as i32 / 2,
+        y: b.y + b.height as i32 / 2,
+        revision: None,
+    }
 }
 
 #[test]
@@ -388,4 +407,121 @@ fn appkit_clicks_stay_local_to_the_shifted_pill() {
             }
         }
     }
+}
+
+#[test]
+fn transition_clicks_use_the_previous_layout_and_only_preserve_stop() {
+    let mut hud = Hud::new(TestSurfaces::default(), Events::default());
+    let mut events = hud.events.stream();
+    hud.present(scene(PillState::Running)).unwrap();
+    let running = hud.layout.clone().unwrap();
+    let stop = running.stop.unwrap();
+    hud.present(scene(PillState::Paused)).unwrap();
+    hud.windows.inputs.push(UiInput::Click {
+        x: stop.x + stop.width as i32 / 2,
+        y: stop.y + stop.height as i32 / 2,
+        revision: Some(1),
+    });
+    hud.poll().unwrap();
+    assert_eq!(
+        events.next().now_or_never().unwrap().unwrap().unwrap(),
+        OverlayEvent::StopClicked
+    );
+
+    let mut hud = Hud::new(TestSurfaces::default(), Events::default());
+    let mut events = hud.events.stream();
+    hud.present(scene(PillState::Running)).unwrap();
+    let editor = hud.layout.clone().unwrap().editor.unwrap();
+    hud.present(scene(PillState::Reviewing(ReviewPrompt {
+        review_id: 7,
+        summary: "confirm".into(),
+        deadline: Instant::now() + Duration::from_secs(10),
+    })))
+    .unwrap();
+    // This point was in the Running editor; in the new Reviewing layout it can
+    // land on Confirm. It must not confirm.
+    hud.windows.inputs.push(UiInput::Click {
+        x: editor.x + editor.width as i32 / 2,
+        y: editor.y + editor.height as i32 / 2,
+        revision: Some(1),
+    });
+    hud.poll().unwrap();
+    assert!(
+        events.next().now_or_never().is_none(),
+        "ambiguous transition click must not fire Confirm"
+    );
+}
+
+#[test]
+fn failed_capture_hide_restores_editing_focus_and_hidden_count() {
+    let mut hud = Hud::new(TestSurfaces::default(), Events::default());
+    hud.present(scene(PillState::Editing)).unwrap();
+    assert!(hud.windows.visible && hud.windows.editing);
+    hud.windows.fail_hide = true;
+    assert!(hud.request(Command::Hide).is_err());
+    assert!(hud.windows.visible);
+    assert!(
+        hud.windows.editing,
+        "editing focus must be restored after hide failure"
+    );
+    assert_eq!(hud.hidden, 0);
+}
+
+#[test]
+fn redraw_and_click_in_the_same_poll_batch_preserve_transition_stop() {
+    let mut hud = Hud::new(TestSurfaces::default(), Events::default());
+    let mut events = hud.events.stream();
+    hud.present(scene(PillState::Running)).unwrap();
+    let stop = hud.layout.as_ref().unwrap().stop.unwrap();
+    hud.present(scene(PillState::Paused)).unwrap();
+    let click = |revision: u64| UiInput::Click {
+        x: stop.x + stop.width as i32 / 2,
+        y: stop.y + stop.height as i32 / 2,
+        revision: Some(revision),
+    };
+    hud.windows.inputs = vec![UiInput::Redraw, click(1)];
+    hud.poll().unwrap();
+    assert_eq!(
+        events.next().now_or_never().unwrap().unwrap().unwrap(),
+        OverlayEvent::StopClicked
+    );
+}
+
+#[test]
+fn redraw_and_click_in_the_same_poll_batch_preserve_review_confirm() {
+    let mut hud = Hud::new(TestSurfaces::default(), Events::default());
+    let mut events = hud.events.stream();
+    hud.present(scene(PillState::Reviewing(ReviewPrompt {
+        review_id: 9,
+        summary: "confirm".into(),
+        deadline: Instant::now() + Duration::from_secs(10),
+    })))
+    .unwrap();
+    let confirm = hud.layout.as_ref().unwrap().confirm.unwrap();
+    let revision = hud.layout_revision;
+    hud.windows.inputs = vec![
+        UiInput::Redraw,
+        UiInput::Click {
+            x: confirm.x + confirm.width as i32 / 2,
+            y: confirm.y + confirm.height as i32 / 2,
+            revision: Some(revision),
+        },
+    ];
+    hud.poll().unwrap();
+    assert_eq!(
+        events.next().now_or_never().unwrap().unwrap().unwrap(),
+        OverlayEvent::ConfirmClicked(9)
+    );
+}
+
+#[test]
+fn full_redraw_forces_canvas_rebuild_even_when_scene_is_unchanged() {
+    let mut hud = Hud::new(TestSurfaces::default(), Events::default());
+    hud.present(scene(PillState::Running)).unwrap();
+    assert_eq!(hud.windows.canvas_updates, 1);
+    hud.present(scene(PillState::Running)).unwrap();
+    assert_eq!(hud.windows.canvas_updates, 1);
+    hud.windows.full_redraw = true;
+    hud.present(scene(PillState::Running)).unwrap();
+    assert_eq!(hud.windows.canvas_updates, 2);
 }

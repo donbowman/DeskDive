@@ -79,7 +79,13 @@ unsafe extern "system" fn procedure(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
         WM_LBUTTONDOWN if !is_own_input() => {
             let x = i32::from(lp as i16);
             let y = i32::from((lp >> 16) as i16);
-            PENDING.with_borrow_mut(|state| state.inputs.push(UiInput::Click(x, y)));
+            PENDING.with_borrow_mut(|state| {
+                state.inputs.push(UiInput::Click {
+                    x,
+                    y,
+                    revision: None,
+                })
+            });
         }
         WM_CHAR if unsafe { GetFocus() } == hwnd => {
             PENDING.with_borrow_mut(|state| state.character(wp as u16));
@@ -243,6 +249,7 @@ impl Surfaces for Windows {
         pill: &Pixmap,
         workspace: Rect,
         pill_bounds: Rect,
+        _revision: u64,
     ) -> Result<(), OverlayError> {
         if let Some(image) = canvas {
             self.canvas.draw(image, workspace)?;

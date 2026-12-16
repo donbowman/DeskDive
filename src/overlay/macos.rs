@@ -128,6 +128,7 @@ impl Surfaces for Panels {
         pill: &Pixmap,
         workspace: Rect,
         pill_bounds: Rect,
+        _revision: u64,
     ) -> Result<(), OverlayError> {
         let (canvas, pill) = (canvas.cloned(), pill.clone());
         self.call(move |windows| windows.draw(canvas.as_ref(), &pill, workspace, pill_bounds))

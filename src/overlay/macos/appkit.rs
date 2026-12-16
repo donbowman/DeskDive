@@ -450,7 +450,11 @@ impl Windows {
                     let p = msg!(event, c"locationInWindow", CGPoint);
                     let (x, y) =
                         appkit_geometry::local_pixel(p.x, p.y, self.bounds.size.height, self.scale);
-                    UiInput::Click(x, y)
+                    UiInput::Click {
+                        x,
+                        y,
+                        revision: None,
+                    }
                 }
                 10 if self.editing => match msg!(event, c"keyCode", u16) {
                     KeyCode::DELETE => UiInput::Backspace,

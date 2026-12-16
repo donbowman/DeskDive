@@ -51,7 +51,7 @@ impl PillState {
 
 /// The surface bounds are global. Hit regions are local to the Pill, in pixels.
 /// Painting and interaction use the same layout, including on narrow displays.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct PillLayout {
     pub bounds: Rect,
     pub orb: Rect,

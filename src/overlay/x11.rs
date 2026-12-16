@@ -308,7 +308,11 @@ impl Windows {
                     self.ensure_above(e.window)?;
                 }
                 Event::ButtonPress(e) if e.event == self.pill && e.detail == 1 => {
-                    inputs.push(UiInput::Click(e.event_x.into(), e.event_y.into()));
+                    inputs.push(UiInput::Click {
+                        x: e.event_x.into(),
+                        y: e.event_y.into(),
+                        revision: None,
+                    });
                 }
                 Event::KeyPress(e) if e.event == self.pill && self.target.is_some() => {
                     if e.state
@@ -420,6 +424,7 @@ impl Surfaces for Windows {
         pill: &Pixmap,
         workspace: Rect,
         pill_bounds: Rect,
+        _revision: u64,
     ) -> Result<(), OverlayError> {
         if let Some(canvas) = canvas {
             self.upload(self.canvas, canvas, workspace)
