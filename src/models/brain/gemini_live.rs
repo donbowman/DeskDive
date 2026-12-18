@@ -272,6 +272,7 @@ struct Session {
     audio: bool,
     encoding: FuturesUnordered<BoxFuture<'static, EncodedFrame>>,
     awaiting_turn: bool,
+    input_closed: bool,
     latest: Option<(crate::desktop::Observation, u64)>,
     deferred_tools: VecDeque<(String, ResultMsg)>,
     scene: tools::Scene,
@@ -323,6 +324,8 @@ impl Session {
                     }
                     Some(None) => {
                         *open = false;
+                        self.input_closed = true;
+                        self.pending.clear();
                         if !fresh {
                             self.latest = None;
                         }
@@ -383,6 +386,8 @@ impl Session {
             None => {
                 self.latest = None;
                 *open = false;
+                self.input_closed = true;
+                self.pending.clear();
             }
         }
         Ok(())
@@ -624,9 +629,19 @@ impl Session {
                 }
             }
             // An interrupted turn still gets a turnComplete. Its replacement
-            // has already started sending PCM on this socket.
+            // has already started sending PCM on this socket. A tool call can
+            // also end its generation before the client returns the result;
+            // keep the dialogue alive until every pending call is answered and
+            // the model finishes the follow-up turn.
             if content["turnComplete"] == true && !std::mem::take(&mut self.interrupted) {
-                events.emit(BrainEvent::Finished).await?;
+                if self.input_closed || self.pending.is_empty() {
+                    events.emit(BrainEvent::Finished).await?;
+                } else {
+                    tracing::debug!(
+                        pending = self.pending.len(),
+                        "Gemini Live turn complete deferred while tool calls are pending"
+                    );
+                }
             }
         }
         Ok(invalidated)

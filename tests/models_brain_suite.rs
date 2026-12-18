@@ -1098,6 +1098,57 @@ async fn gemini_duplex_pcm_transcripts_and_tool_round_trip() {
 }
 
 #[tokio::test]
+async fn gemini_duplex_tool_call_survives_early_turn_complete_until_follow_up_reply() {
+    let listener = bind().await;
+    let live = brain::build(&live_profile(&listener), Some("live-test")).unwrap();
+    let (tx, rx) = unbounded();
+    let server = tokio::spawn(async move {
+        let mut ws = live_server(&listener, true).await;
+        assert_eq!(receive(&mut ws).await["realtimeInput"]["text"], "go");
+        send(
+            &mut ws,
+            json!({"toolCall":{"functionCalls":[{"name":"text","id":"live-1","args":{"text":"hello"}}]}}),
+        )
+        .await;
+        // Gemini can end the tool-call generation before the client responds.
+        send(
+            &mut ws,
+            json!({"serverContent":{"generationComplete":true,"turnComplete":true}}),
+        )
+        .await;
+        let answer = receive(&mut ws).await;
+        let result = &answer["toolResponse"]["functionResponses"][0];
+        assert_eq!(result["id"], "live-1");
+        assert_eq!(result["name"], "text");
+        send(
+            &mut ws,
+            json!({"serverContent":{"outputTranscription":{"text":"done"},"turnComplete":true}}),
+        )
+        .await;
+        ws.close(None).await.unwrap();
+    });
+    tx.unbounded_send(BrainInput::Text("go".into())).unwrap();
+    let mut out = live.open(context(), rx.boxed());
+    let Some(BrainEvent::Update { update, .. }) = out.try_next().await.unwrap() else {
+        panic!("expected the tool update");
+    };
+    assert_eq!(update, Update::Ready(Action::Text("hello".into())));
+    assert!(
+        tokio::time::timeout(Duration::from_millis(50), out.next())
+            .await
+            .is_err(),
+        "tool turn must stay open until the tool result is returned"
+    );
+    tx.unbounded_send(tool_result("live-1")).unwrap();
+    drop(tx);
+    assert_eq!(
+        out.try_collect::<Vec<_>>().await.unwrap(),
+        [BrainEvent::TextDelta("done".into()), BrainEvent::Finished]
+    );
+    server.await.unwrap();
+}
+
+#[tokio::test]
 async fn gemini_samples_30_fps_at_one_jpeg_per_second_without_throttling_audio() {
     let listener = bind().await;
     let live = brain::build(&live_profile(&listener), Some("live-test")).unwrap();
