@@ -67,7 +67,7 @@ pub(super) fn declarations(motor: super::MotorMode) -> Vec<Value> {
     };
     let norm_rect = json!({
         "type":"object",
-        "description":"Optional screen rectangle as fractions of the full selected monitor or virtual desktop from top left (0,0) to bottom right (1,1), never pixels. Always measured against the full desktop, not nested inside a previous crop.",
+        "description":"Optional screen rectangle as fractions of the full selected monitor or virtual desktop from top left (0,0) to bottom right (1,1), never pixels. Always measured against the full desktop, not nested inside a previous crop. Origins must be in [0,1); rectangles extending past the right or bottom edge are clamped to the edge.",
         "properties":{"x":coordinate,"y":coordinate,"width":coordinate,"height":coordinate},
         "required":["x","y","width","height"]
     });
@@ -316,12 +316,32 @@ fn norm_rect(value: &Value, field: &str) -> Result<NormRect, ModelError> {
             .as_f64()
             .ok_or_else(|| invalid(format!("{field}.{key} must be a number in [0,1]")))
     };
-    let region = NormRect {
+    let mut region = NormRect {
         x: axis("x")?,
         y: axis("y")?,
         width: axis("width")?,
         height: axis("height")?,
     };
+    if !region.x.is_finite()
+        || !region.y.is_finite()
+        || !region.width.is_finite()
+        || !region.height.is_finite()
+        || region.x < 0.0
+        || region.y < 0.0
+        || region.x >= 1.0
+        || region.y >= 1.0
+        || region.width <= 0.0
+        || region.height <= 0.0
+    {
+        return Err(invalid(format!(
+            "{field} must have an origin inside [0,1) and positive width/height"
+        )));
+    }
+    // Models commonly describe a crop from a left/top offset to the screen
+    // edge and overshoot the right/bottom bound during estimation. Clamp the
+    // extent to the screen instead of rejecting an otherwise valid crop.
+    region.width = region.width.min(1.0 - region.x);
+    region.height = region.height.min(1.0 - region.y);
     region.validate().map_err(|_| {
         invalid(format!(
             "{field} must have positive width/height inside [0,1] screen fractions"
@@ -765,9 +785,41 @@ mod tests {
             })
         );
         assert!(update("inspect", json!({"target": target, "region": region})).is_err());
+        let clamped = update(
+            "inspect",
+            json!({"region":{"x":0.77,"y":0.02,"width":0.35,"height":0.06}}),
+        )
+        .unwrap();
+        let Update::Ready(Action::Inspect {
+            target: None,
+            region: Some(clamped),
+        }) = clamped
+        else {
+            panic!("expected an inspect region");
+        };
+        assert_eq!((clamped.x, clamped.y), (0.77, 0.02));
+        assert!((clamped.width - 0.23).abs() < 1e-12, "{clamped:?}");
+        assert!((clamped.height - 0.06).abs() < 1e-12, "{clamped:?}");
+        let clamped_bottom = update(
+            "inspect",
+            json!({"region":{"x":0.1,"y":0.95,"width":0.2,"height":0.2}}),
+        )
+        .unwrap();
+        let Update::Ready(Action::Inspect {
+            region: Some(clamped_bottom),
+            ..
+        }) = clamped_bottom
+        else {
+            panic!("expected an inspect region");
+        };
+        assert!(
+            (clamped_bottom.height - 0.05).abs() < 1e-12,
+            "{clamped_bottom:?}"
+        );
         for bad in [
-            json!({"region":{"x":0.9,"y":0.0,"width":0.2,"height":0.1}}),
-            json!({"region":{"x":0.0,"y":0.0,"width":0.0,"height":0.1}}),
+            json!({"region":{"x":0.9,"y":0.0,"width":0.0,"height":0.1}}),
+            json!({"region":{"x":1.0,"y":0.0,"width":0.1,"height":0.1}}),
+            json!({"region":{"x":-0.1,"y":0.0,"width":0.2,"height":0.1}}),
             json!({"region":{"x":0.0,"y":0.0,"width":0.5}}),
             json!({"region":"right"}),
         ] {
