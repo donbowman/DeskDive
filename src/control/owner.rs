@@ -382,6 +382,10 @@ impl Owner {
                 ..
             } => pressed && !on_overlay,
             InputKind::Scroll { delta } => delta != 0,
+            // The beacon reports physical activity without key or pointer
+            // details. It pauses an active run, but does not interrupt the
+            // Reviewing phase where the user must be able to click Confirm.
+            InputKind::Activity => running,
         };
         if takeover && (running || self.status.state == Reviewing) {
             let _ = self.interrupt(Paused).await;

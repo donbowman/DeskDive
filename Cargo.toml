@@ -14,6 +14,8 @@ wayland = [
     "dep:libc",
     "dep:wayland-client",
     "dep:wayland-protocols",
+    "dep:wayland-protocols-plasma",
+    "dep:xkbcommon-dl",
     "dep:zbus",
 ]
 
@@ -45,7 +47,9 @@ xxhash-rust = { version = "0.8", features = ["xxh3"] }
 libc = { version = "0.2", optional = true }
 wayland-client = { version = "0.31", optional = true }
 wayland-protocols = { version = "0.32", optional = true, features = ["client", "unstable", "staging"] }
+wayland-protocols-plasma = { version = "0.3", optional = true, features = ["client"] }
 x11rb = { version = "0.13.2", default-features = false, features = ["randr", "render", "shape", "xfixes", "xinput", "xtest", "xkb", "composite", "shm", "image"] }
+xkbcommon-dl = { version = "0.4", optional = true }
 zbus = { version = "6.6", optional = true, default-features = false, features = ["tokio"] }
 
 [target.'cfg(any(target_os = "windows", target_os = "macos"))'.dependencies]
@@ -64,3 +68,11 @@ tokio = { version = "1", features = ["rt", "macros", "net", "time", "test-util"]
 
 [build-dependencies]
 cc = "1.14"
+
+[target.'cfg(target_os = "linux")'.dev-dependencies]
+wayland-backend = "0.3"
+
+[[bin]]
+name = "deskdive-input-beacon"
+path = "src/bin/deskdive-input-beacon.rs"
+required-features = ["wayland"]

@@ -5,7 +5,7 @@ pub(crate) const ESCAPE: u32 = 0xff1b;
 pub(crate) const RETURN: u32 = 0xff0d;
 pub(crate) const BACKSPACE: u32 = 0xff08;
 
-fn symbol(key: &str) -> Option<u32> {
+pub(crate) fn symbol(key: &str) -> Option<u32> {
     let lower = key.to_ascii_lowercase();
     Some(match lower.as_str() {
         "ctrl" | "control" => 0xffe3,
@@ -39,7 +39,7 @@ fn symbol(key: &str) -> Option<u32> {
     })
 }
 
-fn char_symbol(ch: char) -> u32 {
+pub(crate) fn char_symbol(ch: char) -> u32 {
     match ch {
         '\r' | '\n' => RETURN,
         '\t' => 0xff09,

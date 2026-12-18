@@ -191,7 +191,7 @@ fn summarize(samples: &[Sample]) -> Vec<Summary<'_>> {
                 mean_error_px: (!errors.is_empty())
                     .then(|| errors.iter().sum::<f64>() / errors.len() as f64),
                 accuracy: (metric == "grounding" && measured > 0)
-                    .then(|| passed as f64 / measured as f64),
+                    .then_some(passed as f64 / measured as f64),
                 confirmed: verdict("confirmed"),
                 contradicted: verdict("contradicted"),
                 uncertain: verdict("uncertain"),

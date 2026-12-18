@@ -1,7 +1,7 @@
-//! Optional, capture-only Wayland path. Compositors differ in how they expose
-//! screenshots: wlroots compositors work with `grim`, while KDE Plasma's KWin
-//! serves screenshots over `org.kde.KWin.ScreenShot2` (with Spectacle as a
-//! fallback). No global input capabilities are assumed in a Wayland session.
+//! Optional Wayland path: screenshots via grim or KDE Plasma's KWin
+//! ScreenShot2 (with Spectacle fallback), plus optional KDE Plasma pointer and
+//! keyboard injection through org_kde_kwin_fake_input. Physical input
+//! monitoring comes from the optional deskdive-input-beacon safety service.
 
 use std::collections::HashMap;
 use std::io::Read;
@@ -16,6 +16,7 @@ use std::time::{Duration, Instant};
 use zbus::{Fd, OwnedVariant, Variant};
 
 use super::kwin::{self, LogicalOutput};
+use super::wayland_input::KWinInput;
 use super::*;
 
 #[derive(Clone, Debug, PartialEq)]
@@ -32,7 +33,13 @@ pub struct WaylandDesktop {
     core: Arc<DesktopCore>,
     monitors: Arc<Mutex<Vec<WaylandMonitor>>>,
     capture: Arc<Mutex<CaptureTool>>,
+    input: Option<Arc<Mutex<KWinInput>>>,
+    input_reason: Option<String>,
+    refresh_outputs: bool,
+    beacon_socket: Option<PathBuf>,
 }
+
+const WAYLAND_INPUT_ENV: &str = "DESKDIVE_WAYLAND_INPUT";
 
 pub fn connect() -> Result<Arc<dyn DesktopBackend>, DesktopError> {
     Ok(Arc::new(WaylandDesktop::new()?))
@@ -1172,19 +1179,79 @@ fn map_spectacle_frame(
     Ok(canvas)
 }
 
-fn unavailable() -> DesktopError {
-    DesktopError::Unavailable("Wayland input".into())
-}
-
 fn kwin_error_is_unavailable(error: &DesktopError) -> bool {
     matches!(error, DesktopError::Unavailable(_))
 }
 
 impl WaylandDesktop {
+    fn input_opt_in_from(value: Option<&str>) -> bool {
+        value.is_some_and(|value| {
+            matches!(
+                value.trim().to_ascii_lowercase().as_str(),
+                "1" | "true" | "yes" | "on" | "experimental"
+            )
+        })
+    }
+
+    fn input_opt_in() -> bool {
+        let value = std::env::var(WAYLAND_INPUT_ENV).ok();
+        Self::input_opt_in_from(value.as_deref())
+    }
+
+    fn connect_input() -> (Option<Arc<Mutex<KWinInput>>>, Option<String>) {
+        if CaptureTool::detect() != CaptureTool::KWin {
+            return (
+                None,
+                Some(
+                    "Wayland input injection is currently available on KDE Plasma Wayland only"
+                        .into(),
+                ),
+            );
+        }
+        if !Self::input_opt_in() {
+            return (
+                None,
+                Some(format!(
+                    "Wayland input injection is disabled by default; set {WAYLAND_INPUT_ENV}=1 to opt in to experimental input (install the input beacon for physical takeover detection)"
+                )),
+            );
+        }
+        match KWinInput::connect() {
+            Ok(input) => (Some(Arc::new(Mutex::new(input))), None),
+            Err(error) => {
+                tracing::debug!("Wayland input injection unavailable: {error}");
+                (None, Some(error.to_string()))
+            }
+        }
+    }
+
+    fn input(&self) -> Result<&Arc<Mutex<KWinInput>>, DesktopError> {
+        self.input.as_ref().ok_or_else(|| {
+            DesktopError::Unavailable(
+                self.input_reason
+                    .clone()
+                    .unwrap_or_else(|| "Wayland input".into()),
+            )
+        })
+    }
+
+    fn probe_beacon_socket() -> Option<PathBuf> {
+        match crate::input_beacon::probe_healthy() {
+            Ok(snapshot) => Some(snapshot.path),
+            Err(error) => {
+                tracing::debug!("Wayland input beacon unavailable: {error}");
+                None
+            }
+        }
+    }
+
     pub fn new() -> Result<Self, DesktopError> {
+        let (input, input_reason) = Self::connect_input();
         let detected = CaptureTool::detect();
         if detected == CaptureTool::KWin {
-            return Self::new_kwin();
+            let mut desktop = Self::new_kwin(input, input_reason)?;
+            desktop.beacon_socket = Self::probe_beacon_socket();
+            return Ok(desktop);
         }
         let probe = frame(CaptureTool::Grim)?;
         let bounds = extent(&probe);
@@ -1201,10 +1268,17 @@ impl WaylandDesktop {
             core: Arc::default(),
             monitors: Arc::new(Mutex::new(vec![monitor])),
             capture: Arc::new(Mutex::new(CaptureTool::Grim)),
+            input,
+            input_reason,
+            refresh_outputs: false,
+            beacon_socket: Self::probe_beacon_socket(),
         })
     }
 
-    fn new_kwin() -> Result<Self, DesktopError> {
+    fn new_kwin(
+        input: Option<Arc<Mutex<KWinInput>>>,
+        input_reason: Option<String>,
+    ) -> Result<Self, DesktopError> {
         let outputs = match kwin::logical_outputs() {
             Ok(outputs) => outputs,
             Err(discovery) if kwin_error_is_unavailable(&discovery) => {
@@ -1230,6 +1304,10 @@ impl WaylandDesktop {
                     core: Arc::default(),
                     monitors: Arc::new(Mutex::new(vec![monitor])),
                     capture: Arc::new(Mutex::new(CaptureTool::Spectacle)),
+                    input,
+                    input_reason,
+                    refresh_outputs: false,
+                    beacon_socket: None,
                 });
             }
             Err(discovery) => return Err(discovery),
@@ -1239,6 +1317,10 @@ impl WaylandDesktop {
                 core: Arc::default(),
                 monitors: Arc::new(Mutex::new(monitors)),
                 capture: Arc::new(Mutex::new(CaptureTool::KWin)),
+                input,
+                input_reason,
+                refresh_outputs: true,
+                beacon_socket: None,
             }),
             Err(primary) if kwin_error_is_unavailable(&primary) => {
                 let monitors = fallback_monitors_from_outputs(&outputs)?;
@@ -1255,11 +1337,220 @@ impl WaylandDesktop {
                     core: Arc::default(),
                     monitors: Arc::new(Mutex::new(monitors)),
                     capture: Arc::new(Mutex::new(CaptureTool::Spectacle)),
+                    input,
+                    input_reason,
+                    refresh_outputs: false,
+                    beacon_socket: None,
                 })
             }
             Err(primary) => Err(primary),
         }
     }
+
+    #[cfg(test)]
+    pub(super) fn with_input_for_test(input: Arc<Mutex<KWinInput>>) -> Self {
+        let bounds = Rect {
+            x: 0,
+            y: 0,
+            width: 1280,
+            height: 720,
+        };
+        Self {
+            core: Arc::default(),
+            monitors: Arc::new(Mutex::new(vec![WaylandMonitor {
+                info: MonitorInfo {
+                    id: "wayland".into(),
+                    bounds,
+                    scale_factor: 1.0,
+                    primary: true,
+                },
+                logical: bounds,
+            }])),
+            capture: Arc::new(Mutex::new(CaptureTool::Grim)),
+            input: Some(input),
+            input_reason: None,
+            refresh_outputs: false,
+            beacon_socket: None,
+        }
+    }
+
+    fn refresh_kwin_monitors(&self) {
+        if !self.refresh_outputs {
+            return;
+        }
+        let Ok(outputs) = kwin::logical_outputs() else {
+            return;
+        };
+        let Ok(monitors) = place_monitors(
+            outputs
+                .iter()
+                .map(|output| MonitorFact {
+                    name: output.name.clone(),
+                    logical: output.logical,
+                    native: output.native,
+                    scale: output.scale,
+                })
+                .collect(),
+        ) else {
+            return;
+        };
+        let mut current = self.monitors.lock().unwrap();
+        if *current != monitors {
+            tracing::debug!("Wayland output geometry changed; refreshing monitors");
+            *current = monitors;
+        }
+    }
+
+    fn input_status(&self) -> InputInjectionStatus {
+        match &self.input {
+            Some(input) => {
+                let keyboard_ready = input.lock().unwrap().keyboard_ready();
+                InputInjectionStatus {
+                    pointer_ready: true,
+                    pointer_detail: "via org_kde_kwin_fake_input".into(),
+                    keyboard_ready,
+                    keyboard_detail: if keyboard_ready {
+                        "via compositor XKB keymap".into()
+                    } else {
+                        "compositor did not provide an XKB keymap".into()
+                    },
+                }
+            }
+            None => {
+                let reason = self
+                    .input_reason
+                    .clone()
+                    .unwrap_or_else(|| "Wayland input unavailable".into());
+                InputInjectionStatus {
+                    pointer_ready: false,
+                    pointer_detail: reason.clone(),
+                    keyboard_ready: false,
+                    keyboard_detail: reason,
+                }
+            }
+        }
+    }
+
+    fn native_to_logical(&self, x: i32, y: i32) -> Result<(f64, f64), DesktopError> {
+        let monitors = self.monitors.lock().unwrap();
+        let monitor = monitors
+            .iter()
+            .find(|monitor| monitor.info.bounds.contains(x, y))
+            .ok_or_else(|| {
+                DesktopError::InvalidInput(format!(
+                    "pointer ({x}, {y}) is outside Wayland monitors"
+                ))
+            })?;
+        let native = monitor.info.bounds;
+        let logical = monitor.logical;
+        let sx = f64::from(native.width) / f64::from(logical.width.max(1));
+        let sy = f64::from(native.height) / f64::from(logical.height.max(1));
+        let lx = f64::from(logical.x) + f64::from(x - native.x) / sx;
+        let ly = f64::from(logical.y) + f64::from(y - native.y) / sy;
+        Ok((lx, ly))
+    }
+}
+
+struct BeaconStreamState {
+    path: PathBuf,
+    stream: Option<tokio::net::UnixStream>,
+    done: bool,
+}
+
+fn boxed_beacon_events(path: PathBuf) -> BoxStream<'static, Result<InputEvent, DesktopError>> {
+    use tokio::io::AsyncReadExt as _;
+    Box::pin(futures::stream::unfold(
+        BeaconStreamState {
+            path,
+            stream: None,
+            done: false,
+        },
+        |mut state| async move {
+            if state.done {
+                return None;
+            }
+            loop {
+                if state.stream.is_none() {
+                    match tokio::net::UnixStream::connect(&state.path).await {
+                        Ok(stream) => state.stream = Some(stream),
+                        Err(error) => {
+                            state.done = true;
+                            return Some((
+                                Err(DesktopError::Unavailable(format!(
+                                    "input beacon {}: {error}",
+                                    state.path.display()
+                                ))),
+                                state,
+                            ));
+                        }
+                    }
+                }
+                let mut bytes = [0u8; crate::input_beacon::FRAME_LEN];
+                let read = match state.stream.as_mut() {
+                    Some(stream) => stream.read_exact(&mut bytes).await,
+                    None => unreachable!("beacon stream initialized"),
+                };
+                if let Err(error) = read {
+                    state.done = true;
+                    state.stream = None;
+                    return Some((
+                        Err(DesktopError::Backend(format!(
+                            "input beacon {}: {error}",
+                            state.path.display()
+                        ))),
+                        state,
+                    ));
+                }
+                let frame = match crate::input_beacon::BeaconFrame::decode(&bytes) {
+                    Ok(frame) => frame,
+                    Err(error) => {
+                        state.done = true;
+                        state.stream = None;
+                        return Some((
+                            Err(DesktopError::Backend(format!(
+                                "input beacon protocol error: {error}"
+                            ))),
+                            state,
+                        ));
+                    }
+                };
+                match frame.event {
+                    crate::input_beacon::BeaconEvent::State => {
+                        // The daemon rate-limits BUSY state frames while
+                        // physical input continues, so each BUSY frame is a
+                        // fresh takeover opportunity (not just the first edge).
+                        if frame.busy {
+                            return Some((
+                                Ok(InputEvent {
+                                    source: InputSource::Physical,
+                                    at: tokio::time::Instant::now(),
+                                    kind: InputKind::Activity,
+                                }),
+                                state,
+                            ));
+                        }
+                    }
+                    crate::input_beacon::BeaconEvent::EscapePress => {
+                        return Some((
+                            Ok(InputEvent {
+                                source: InputSource::Physical,
+                                at: tokio::time::Instant::now(),
+                                kind: InputKind::Key {
+                                    key: "Escape".into(),
+                                    pressed: true,
+                                },
+                            }),
+                            state,
+                        ));
+                    }
+                    crate::input_beacon::BeaconEvent::Other(_) => {
+                        // Forward-compatible: ignore event types this client
+                        // does not understand and keep reading the stream.
+                    }
+                }
+            }
+        },
+    ))
 }
 
 impl Driver for WaylandDesktop {
@@ -1271,7 +1562,12 @@ impl Driver for WaylandDesktop {
         Some(self.capture.lock().unwrap().name())
     }
 
+    fn input_injection_status(&self) -> Option<InputInjectionStatus> {
+        Some(WaylandDesktop::input_status(self))
+    }
+
     fn monitors(&self) -> Result<Vec<MonitorInfo>, DesktopError> {
+        self.refresh_kwin_monitors();
         Ok(self
             .monitors
             .lock()
@@ -1325,29 +1621,58 @@ impl Driver for WaylandDesktop {
     fn pointer(&self) -> Result<Option<(i32, i32, bool, bool)>, DesktopError> {
         Ok(None)
     }
-    fn move_to(&self, _: i32, _: i32) -> Result<(), DesktopError> {
-        Err(unavailable())
+    fn move_to(&self, x: i32, y: i32) -> Result<(), DesktopError> {
+        let (lx, ly) = self.native_to_logical(x, y)?;
+        let input = self.input()?.clone();
+        input.lock().unwrap().move_to(lx, ly)
     }
-    fn button(&self, _: MouseButton, _: bool) -> Result<(), DesktopError> {
-        Err(unavailable())
+    fn button(&self, button: MouseButton, pressed: bool) -> Result<(), DesktopError> {
+        let input = self.input()?.clone();
+        input.lock().unwrap().button(button, pressed)
     }
-    fn wheel(&self, _: i32) -> Result<(), DesktopError> {
-        Err(unavailable())
+    fn wheel(&self, delta: i32) -> Result<(), DesktopError> {
+        let input = self.input()?.clone();
+        input.lock().unwrap().wheel(delta)
     }
-    fn key(&self, _: &str, _: bool) -> Result<(), DesktopError> {
-        Err(unavailable())
+    fn key(&self, key: &str, pressed: bool) -> Result<(), DesktopError> {
+        let input = self.input()?.clone();
+        input.lock().unwrap().key(key, pressed)
     }
-    async fn type_text(&self, _: &str) -> Result<(), DesktopError> {
-        Err(unavailable())
+    async fn type_text(&self, text: &str) -> Result<(), DesktopError> {
+        let input = self.input()?.clone();
+        let core = self.core.clone();
+        let planned = input.lock().unwrap().plan_text(text)?;
+        let token = core.interrupt_token();
+        for steps in planned.chars {
+            tokio::task::yield_now().await;
+            {
+                let _held = core.lock_held();
+                if token.is_cancelled() || core.interrupted() {
+                    return Err(DesktopError::Cancelled);
+                }
+                input.lock().unwrap().send_steps(&steps)?;
+            }
+            tokio::task::yield_now().await;
+        }
+        Ok(())
     }
     fn input_events(&self) -> BoxStream<'static, Result<InputEvent, DesktopError>> {
-        // No physical input monitoring is claimed, so there is nothing to report.
-        // An error here would end the whole session, including observation.
-        Box::pin(futures::stream::pending())
+        let Some(path) = self.beacon_socket.clone() else {
+            // No physical input monitoring is claimed, so there is nothing to
+            // report. An error here would end the whole session, including
+            // observation.
+            return Box::pin(futures::stream::pending());
+        };
+        boxed_beacon_events(path)
     }
     fn caps(&self) -> Capabilities {
         Capabilities {
             capture: true,
+            input_injection: self
+                .input
+                .as_ref()
+                .is_some_and(|input| input.lock().unwrap().keyboard_ready()),
+            physical_input_monitoring: self.beacon_socket.is_some(),
             ..Capabilities::default()
         }
     }
@@ -1381,6 +1706,10 @@ mod tests {
                 logical: bounds,
             }])),
             capture: Arc::new(Mutex::new(CaptureTool::Grim)),
+            input: None,
+            input_reason: None,
+            refresh_outputs: false,
+            beacon_socket: None,
         }
     }
 
@@ -1644,6 +1973,100 @@ mod tests {
         };
         let image = decode_kwin_frame(meta, vec![128, 64, 32, 128]).unwrap();
         assert_eq!(image[(0, 0)], image::Rgba([64, 128, 255, 128]));
+    }
+
+    #[tokio::test]
+    async fn beacon_busy_transition_reports_physical_activity() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("beacon.sock");
+        let listener = std::os::unix::net::UnixListener::bind(&path).unwrap();
+        let frames = [
+            crate::input_beacon::BeaconFrame {
+                event: crate::input_beacon::BeaconEvent::State,
+                busy: false,
+                monitored: 1,
+                timestamp_ns: 1,
+            },
+            crate::input_beacon::BeaconFrame {
+                event: crate::input_beacon::BeaconEvent::State,
+                busy: true,
+                monitored: 1,
+                timestamp_ns: 2,
+            },
+            crate::input_beacon::BeaconFrame {
+                event: crate::input_beacon::BeaconEvent::State,
+                busy: true,
+                monitored: 1,
+                timestamp_ns: 3,
+            },
+        ];
+        let bytes: Vec<u8> = frames.iter().flat_map(|frame| frame.encode()).collect();
+        let thread = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let _ = stream.write_all(&bytes);
+        });
+        let mut desktop = desktop();
+        desktop.beacon_socket = Some(path);
+        assert!(desktop.caps().physical_input_monitoring);
+        let mut events = desktop.input_events();
+        for _ in 0..2 {
+            let event = tokio::time::timeout(Duration::from_secs(2), events.next())
+                .await
+                .unwrap()
+                .unwrap()
+                .unwrap();
+            assert_eq!(event.source, InputSource::Physical);
+            assert!(matches!(event.kind, InputKind::Activity));
+        }
+        thread.join().unwrap();
+    }
+
+    #[tokio::test]
+    async fn beacon_escape_events_report_physical_escape_presses() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("beacon.sock");
+        let listener = std::os::unix::net::UnixListener::bind(&path).unwrap();
+        let frames = [
+            crate::input_beacon::BeaconFrame {
+                event: crate::input_beacon::BeaconEvent::Other(200),
+                busy: false,
+                monitored: 1,
+                timestamp_ns: 1,
+            },
+            crate::input_beacon::BeaconFrame {
+                event: crate::input_beacon::BeaconEvent::EscapePress,
+                busy: true,
+                monitored: 1,
+                timestamp_ns: 2,
+            },
+            crate::input_beacon::BeaconFrame {
+                event: crate::input_beacon::BeaconEvent::EscapePress,
+                busy: true,
+                monitored: 1,
+                timestamp_ns: 3,
+            },
+        ];
+        let bytes: Vec<u8> = frames.iter().flat_map(|frame| frame.encode()).collect();
+        let thread = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let _ = stream.write_all(&bytes);
+        });
+        let mut desktop = desktop();
+        desktop.beacon_socket = Some(path);
+        let mut events = desktop.input_events();
+        for _ in 0..2 {
+            let event = tokio::time::timeout(Duration::from_secs(2), events.next())
+                .await
+                .unwrap()
+                .unwrap()
+                .unwrap();
+            assert_eq!(event.source, InputSource::Physical);
+            assert!(matches!(
+                event.kind,
+                InputKind::Key { ref key, pressed: true } if key == "Escape"
+            ));
+        }
+        thread.join().unwrap();
     }
 
     #[test]
@@ -2080,5 +2503,118 @@ mod tests {
         assert!(caps.capture);
         assert!(!caps.input_injection && !caps.physical_input_monitoring);
         assert!(!caps.capture_exclusion);
+    }
+
+    #[test]
+    fn wayland_input_requires_explicit_opt_in() {
+        for value in [None, Some(""), Some("0"), Some("no"), Some("off")] {
+            assert!(!WaylandDesktop::input_opt_in_from(value), "{value:?}");
+        }
+        for value in [Some("1"), Some("true"), Some(" YES "), Some("experimental")] {
+            assert!(WaylandDesktop::input_opt_in_from(value), "{value:?}");
+        }
+    }
+
+    #[test]
+    fn disabled_wayland_input_reports_the_reason_without_claiming_caps() {
+        let mut desktop = desktop();
+        desktop.input_reason = Some("disabled for test".into());
+        let caps = desktop.caps();
+        assert!(!caps.input_injection && !caps.physical_input_monitoring);
+        let status = DesktopBackend::input_injection_status(&desktop).unwrap();
+        assert!(!status.pointer_ready && !status.keyboard_ready);
+        assert!(status.pointer_detail.contains("disabled for test"));
+        assert!(status.keyboard_detail.contains("disabled for test"));
+    }
+
+    #[test]
+    fn pointer_mapping_rejects_coordinates_after_a_monitor_shrinks() {
+        let desktop = desktop();
+        {
+            let mut monitors = desktop.monitors.lock().unwrap();
+            monitors[0].info.bounds = Rect {
+                x: 0,
+                y: 0,
+                width: 300,
+                height: 150,
+            };
+            monitors[0].logical = monitors[0].info.bounds;
+        }
+        assert_eq!(desktop.native_to_logical(299, 149).unwrap(), (299.0, 149.0));
+        {
+            let mut monitors = desktop.monitors.lock().unwrap();
+            monitors[0].info.bounds = Rect {
+                x: 0,
+                y: 0,
+                width: 100,
+                height: 100,
+            };
+            monitors[0].logical = monitors[0].info.bounds;
+        }
+        assert!(matches!(
+            desktop.native_to_logical(299, 149),
+            Err(DesktopError::InvalidInput(_))
+        ));
+        assert_eq!(desktop.native_to_logical(99, 99).unwrap(), (99.0, 99.0));
+    }
+
+    #[test]
+    fn native_pointer_coordinates_map_to_logical_output_space() {
+        let desktop = WaylandDesktop {
+            core: Arc::default(),
+            monitors: Arc::new(Mutex::new(vec![
+                WaylandMonitor {
+                    info: MonitorInfo {
+                        id: "left".into(),
+                        bounds: Rect {
+                            x: 0,
+                            y: 0,
+                            width: 1920,
+                            height: 1080,
+                        },
+                        scale_factor: 1.0,
+                        primary: true,
+                    },
+                    logical: Rect {
+                        x: 0,
+                        y: 0,
+                        width: 1920,
+                        height: 1080,
+                    },
+                },
+                WaylandMonitor {
+                    info: MonitorInfo {
+                        id: "right".into(),
+                        bounds: Rect {
+                            x: 2400,
+                            y: 0,
+                            width: 1440,
+                            height: 2560,
+                        },
+                        scale_factor: 1.2,
+                        primary: false,
+                    },
+                    logical: Rect {
+                        x: 1920,
+                        y: 0,
+                        width: 1200,
+                        height: 2133,
+                    },
+                },
+            ])),
+            capture: Arc::new(Mutex::new(CaptureTool::KWin)),
+            input: None,
+            input_reason: None,
+            refresh_outputs: false,
+            beacon_socket: None,
+        };
+        assert_eq!(desktop.native_to_logical(100, 50).unwrap(), (100.0, 50.0));
+        let (x, y) = desktop.native_to_logical(2400 + 720, 1280).unwrap();
+        assert!((x - 2520.0).abs() < 0.001, "{x}");
+        assert!((y - 1066.5).abs() < 0.1, "{y}");
+        assert!(matches!(
+            desktop.native_to_logical(2000, 0),
+            Err(DesktopError::InvalidInput(_))
+        ));
     }
 }

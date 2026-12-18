@@ -28,7 +28,10 @@ pub const FAKE_INPUT_INTERFACE: &str = "org_kde_kwin_fake_input";
 /// Permissions this branch needs KWin to grant. Later KDE branches append
 /// their own (field, interface) pair here instead of writing a second file.
 fn requirements() -> Vec<(&'static str, &'static str)> {
-    vec![(DBUS_RESTRICTED_FIELD, SCREENSHOT2_INTERFACE)]
+    vec![
+        (DBUS_RESTRICTED_FIELD, SCREENSHOT2_INTERFACE),
+        (WAYLAND_INTERFACES_FIELD, FAKE_INPUT_INTERFACE),
+    ]
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -1086,6 +1089,10 @@ mod tests {
         assert!(merged.contains("NoDisplay=true\n"), "{merged}");
         assert!(
             merged.contains("X-KDE-DBUS-Restricted-Interfaces=org.kde.KWin.ScreenShot2\n"),
+            "{merged}"
+        );
+        assert!(
+            merged.contains("X-KDE-Wayland-Interfaces=org_kde_kwin_fake_input\n"),
             "{merged}"
         );
     }

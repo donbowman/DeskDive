@@ -31,6 +31,9 @@ pub(super) trait Driver: Clone + Send + Sync + 'static {
     fn capture_backend(&self) -> Option<&'static str> {
         None
     }
+    fn input_injection_status(&self) -> Option<InputInjectionStatus> {
+        None
+    }
     fn record(&self, _primitive: Primitive) {}
 }
 
@@ -81,6 +84,22 @@ impl DesktopCore {
 
     pub(super) fn held(&self) -> Vec<Held> {
         self.held.lock().unwrap().clone()
+    }
+
+    #[cfg(all(target_os = "linux", feature = "wayland"))]
+    pub(super) fn interrupt_token(&self) -> CancellationToken {
+        self.interrupt.lock().unwrap().clone()
+    }
+
+    #[cfg(all(target_os = "linux", feature = "wayland"))]
+    pub(super) fn interrupted(&self) -> bool {
+        self.interrupt.lock().unwrap().is_cancelled()
+    }
+
+    /// Serializes cooperative text dispatch with release_all_inputs.
+    #[cfg(all(target_os = "linux", feature = "wayland"))]
+    pub(super) fn lock_held(&self) -> std::sync::MutexGuard<'_, Vec<Held>> {
+        self.held.lock().unwrap()
     }
 
     fn release(&self, driver: &impl Driver) -> Result<(), DesktopError> {
@@ -437,5 +456,9 @@ impl<D: Driver> DesktopBackend for D {
 
     fn capture_backend(&self) -> Option<&'static str> {
         Driver::capture_backend(self)
+    }
+
+    fn input_injection_status(&self) -> Option<InputInjectionStatus> {
+        Driver::input_injection_status(self)
     }
 }
