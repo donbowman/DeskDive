@@ -112,13 +112,28 @@ enum Command {
         #[arg(long)]
         headless: bool,
     },
-    /// Register this executable's KDE desktop entry for KWin Wayland permissions.
+    /// Register this executable's KDE desktop entry for KWin Wayland permissions,
+    /// or install the physical input safety beacon with --input-beacon.
     #[cfg(all(target_os = "linux", feature = "wayland"))]
-    #[command(after_help = examples!("register", "register --overwrite"))]
+    #[command(after_help = examples!(
+        "register",
+        "register --overwrite",
+        "register --input-beacon",
+        "register --input-beacon --no-root"
+    ))]
     Register {
         /// Update an existing deskdive.desktop entry instead of refusing.
         #[arg(long)]
         overwrite: bool,
+        /// Install the physical input safety beacon service instead of the
+        /// KDE desktop entry.
+        #[arg(long)]
+        input_beacon: bool,
+        /// Install the beacon as a systemd user service without root.
+        /// The user must already have read access to /dev/input/event* or
+        /// arrange it out of band.
+        #[arg(long, requires = "input_beacon")]
+        no_root: bool,
     },
 }
 
@@ -383,7 +398,34 @@ async fn execute(cli: Cli) -> Result<(), Error> {
         }
     }
     #[cfg(all(target_os = "linux", feature = "wayland"))]
-    if let Command::Register { overwrite } = &cli.command {
+    if let Command::Register {
+        overwrite,
+        input_beacon,
+        no_root,
+    } = &cli.command
+    {
+        if *input_beacon {
+            let mode = if *no_root {
+                deskdive::input_beacon::InstallMode::User
+            } else {
+                deskdive::input_beacon::InstallMode::System
+            };
+            let report = deskdive::input_beacon::install(mode)?;
+            println!(
+                "Installed input beacon at {} ({})",
+                report.binary_path.display(),
+                match report.mode {
+                    deskdive::input_beacon::InstallMode::System => "system service",
+                    deskdive::input_beacon::InstallMode::User => "user service",
+                }
+            );
+            println!("  service: {}", report.unit_path.display());
+            println!("  socket: {}", report.socket_path.display());
+            if let Some(warning) = report.warning {
+                eprintln!("Note: {warning}");
+            }
+            return Ok(());
+        }
         let path = deskdive::desktop::kwin::register_current(*overwrite)?;
         println!("Registered KWin desktop entry at {}", path.display());
         return Ok(());

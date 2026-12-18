@@ -230,9 +230,13 @@ impl XkbKeymap {
         for (mask, modifiers) in self.candidate_modifiers() {
             // SAFETY: query_state is valid and the masks belong to this keymap.
             unsafe {
+                // Resolve against the requested chord modifiers, not the
+                // compositor's depressed mask: pressing Shift as part of a
+                // chord makes KWin report shift depressed before the next key
+                // is resolved, which would otherwise hide the unshifted keysym.
                 (self.handle.xkb_state_update_mask)(
                     self.query_state,
-                    self.modifiers.depressed | mask,
+                    mask,
                     self.modifiers.latched,
                     self.modifiers.locked,
                     0,
@@ -1497,6 +1501,44 @@ mod tests {
             vec![(29, 1), (42, 1), (13, 1), (13, 0), (42, 0), (29, 0),],
             "{keys:?}"
         );
+    }
+
+    #[test]
+    fn shifted_chords_ignore_compositor_depressed_modifiers() {
+        let mut compositor = MockCompositor::new(MockOptions::default());
+        let mut input = compositor.bind_ok();
+        input.key("Ctrl", true).unwrap();
+        compositor.command(Command::SendModifiers {
+            depressed: 4,
+            latched: 0,
+            locked: 0,
+            group: 0,
+        });
+        input.sync().unwrap();
+        input.key("Shift", true).unwrap();
+        compositor.command(Command::SendModifiers {
+            depressed: 5,
+            latched: 0,
+            locked: 0,
+            group: 0,
+        });
+        input.sync().unwrap();
+        input.key("t", true).unwrap();
+        input.key("t", false).unwrap();
+        input.key("Shift", false).unwrap();
+        input.key("Ctrl", false).unwrap();
+
+        input.key("Shift", true).unwrap();
+        compositor.command(Command::SendModifiers {
+            depressed: 1,
+            latched: 0,
+            locked: 0,
+            group: 0,
+        });
+        input.sync().unwrap();
+        input.key("Tab", true).unwrap();
+        input.key("Tab", false).unwrap();
+        input.key("Shift", false).unwrap();
     }
 
     #[test]

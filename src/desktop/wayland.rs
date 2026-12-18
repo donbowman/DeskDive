@@ -1,7 +1,7 @@
 //! Optional Wayland path: screenshots via grim or KDE Plasma's KWin
 //! ScreenShot2 (with Spectacle fallback), plus optional KDE Plasma pointer and
-//! keyboard injection through org_kde_kwin_fake_input. No physical input
-//! monitoring is assumed in a Wayland session.
+//! keyboard injection through org_kde_kwin_fake_input. Physical input
+//! monitoring comes from the optional deskdive-input-beacon safety service.
 
 use std::collections::HashMap;
 use std::io::Read;
@@ -36,6 +36,7 @@ pub struct WaylandDesktop {
     input: Option<Arc<Mutex<KWinInput>>>,
     input_reason: Option<String>,
     refresh_outputs: bool,
+    beacon_socket: Option<PathBuf>,
 }
 
 const WAYLAND_INPUT_ENV: &str = "DESKDIVE_WAYLAND_INPUT";
@@ -1211,7 +1212,7 @@ impl WaylandDesktop {
             return (
                 None,
                 Some(format!(
-                    "Wayland input injection is disabled by default because physical input takeover and double-Escape are not monitored on native Wayland; set {WAYLAND_INPUT_ENV}=1 to opt in to experimental input"
+                    "Wayland input injection is disabled by default; set {WAYLAND_INPUT_ENV}=1 to opt in to experimental input (install the input beacon for physical takeover detection)"
                 )),
             );
         }
@@ -1234,11 +1235,23 @@ impl WaylandDesktop {
         })
     }
 
+    fn probe_beacon_socket() -> Option<PathBuf> {
+        match crate::input_beacon::probe_healthy() {
+            Ok(snapshot) => Some(snapshot.path),
+            Err(error) => {
+                tracing::debug!("Wayland input beacon unavailable: {error}");
+                None
+            }
+        }
+    }
+
     pub fn new() -> Result<Self, DesktopError> {
         let (input, input_reason) = Self::connect_input();
         let detected = CaptureTool::detect();
         if detected == CaptureTool::KWin {
-            return Self::new_kwin(input, input_reason);
+            let mut desktop = Self::new_kwin(input, input_reason)?;
+            desktop.beacon_socket = Self::probe_beacon_socket();
+            return Ok(desktop);
         }
         let probe = frame(CaptureTool::Grim)?;
         let bounds = extent(&probe);
@@ -1258,6 +1271,7 @@ impl WaylandDesktop {
             input,
             input_reason,
             refresh_outputs: false,
+            beacon_socket: Self::probe_beacon_socket(),
         })
     }
 
@@ -1293,6 +1307,7 @@ impl WaylandDesktop {
                     input,
                     input_reason,
                     refresh_outputs: false,
+                    beacon_socket: None,
                 });
             }
             Err(discovery) => return Err(discovery),
@@ -1305,6 +1320,7 @@ impl WaylandDesktop {
                 input,
                 input_reason,
                 refresh_outputs: true,
+                beacon_socket: None,
             }),
             Err(primary) if kwin_error_is_unavailable(&primary) => {
                 let monitors = fallback_monitors_from_outputs(&outputs)?;
@@ -1324,6 +1340,7 @@ impl WaylandDesktop {
                     input,
                     input_reason,
                     refresh_outputs: false,
+                    beacon_socket: None,
                 })
             }
             Err(primary) => Err(primary),
@@ -1353,6 +1370,7 @@ impl WaylandDesktop {
             input: Some(input),
             input_reason: None,
             refresh_outputs: false,
+            beacon_socket: None,
         }
     }
 
@@ -1431,6 +1449,108 @@ impl WaylandDesktop {
         let ly = f64::from(logical.y) + f64::from(y - native.y) / sy;
         Ok((lx, ly))
     }
+}
+
+struct BeaconStreamState {
+    path: PathBuf,
+    stream: Option<tokio::net::UnixStream>,
+    done: bool,
+}
+
+fn boxed_beacon_events(path: PathBuf) -> BoxStream<'static, Result<InputEvent, DesktopError>> {
+    use tokio::io::AsyncReadExt as _;
+    Box::pin(futures::stream::unfold(
+        BeaconStreamState {
+            path,
+            stream: None,
+            done: false,
+        },
+        |mut state| async move {
+            if state.done {
+                return None;
+            }
+            loop {
+                if state.stream.is_none() {
+                    match tokio::net::UnixStream::connect(&state.path).await {
+                        Ok(stream) => state.stream = Some(stream),
+                        Err(error) => {
+                            state.done = true;
+                            return Some((
+                                Err(DesktopError::Unavailable(format!(
+                                    "input beacon {}: {error}",
+                                    state.path.display()
+                                ))),
+                                state,
+                            ));
+                        }
+                    }
+                }
+                let mut bytes = [0u8; crate::input_beacon::FRAME_LEN];
+                let read = match state.stream.as_mut() {
+                    Some(stream) => stream.read_exact(&mut bytes).await,
+                    None => unreachable!("beacon stream initialized"),
+                };
+                if let Err(error) = read {
+                    state.done = true;
+                    state.stream = None;
+                    return Some((
+                        Err(DesktopError::Backend(format!(
+                            "input beacon {}: {error}",
+                            state.path.display()
+                        ))),
+                        state,
+                    ));
+                }
+                let frame = match crate::input_beacon::BeaconFrame::decode(&bytes) {
+                    Ok(frame) => frame,
+                    Err(error) => {
+                        state.done = true;
+                        state.stream = None;
+                        return Some((
+                            Err(DesktopError::Backend(format!(
+                                "input beacon protocol error: {error}"
+                            ))),
+                            state,
+                        ));
+                    }
+                };
+                match frame.event {
+                    crate::input_beacon::BeaconEvent::State => {
+                        // The daemon rate-limits BUSY state frames while
+                        // physical input continues, so each BUSY frame is a
+                        // fresh takeover opportunity (not just the first edge).
+                        if frame.busy {
+                            return Some((
+                                Ok(InputEvent {
+                                    source: InputSource::Physical,
+                                    at: tokio::time::Instant::now(),
+                                    kind: InputKind::Activity,
+                                }),
+                                state,
+                            ));
+                        }
+                    }
+                    crate::input_beacon::BeaconEvent::EscapePress => {
+                        return Some((
+                            Ok(InputEvent {
+                                source: InputSource::Physical,
+                                at: tokio::time::Instant::now(),
+                                kind: InputKind::Key {
+                                    key: "Escape".into(),
+                                    pressed: true,
+                                },
+                            }),
+                            state,
+                        ));
+                    }
+                    crate::input_beacon::BeaconEvent::Other(_) => {
+                        // Forward-compatible: ignore event types this client
+                        // does not understand and keep reading the stream.
+                    }
+                }
+            }
+        },
+    ))
 }
 
 impl Driver for WaylandDesktop {
@@ -1537,9 +1657,13 @@ impl Driver for WaylandDesktop {
         Ok(())
     }
     fn input_events(&self) -> BoxStream<'static, Result<InputEvent, DesktopError>> {
-        // No physical input monitoring is claimed, so there is nothing to report.
-        // An error here would end the whole session, including observation.
-        Box::pin(futures::stream::pending())
+        let Some(path) = self.beacon_socket.clone() else {
+            // No physical input monitoring is claimed, so there is nothing to
+            // report. An error here would end the whole session, including
+            // observation.
+            return Box::pin(futures::stream::pending());
+        };
+        boxed_beacon_events(path)
     }
     fn caps(&self) -> Capabilities {
         Capabilities {
@@ -1548,6 +1672,7 @@ impl Driver for WaylandDesktop {
                 .input
                 .as_ref()
                 .is_some_and(|input| input.lock().unwrap().keyboard_ready()),
+            physical_input_monitoring: self.beacon_socket.is_some(),
             ..Capabilities::default()
         }
     }
@@ -1584,6 +1709,7 @@ mod tests {
             input: None,
             input_reason: None,
             refresh_outputs: false,
+            beacon_socket: None,
         }
     }
 
@@ -1847,6 +1973,100 @@ mod tests {
         };
         let image = decode_kwin_frame(meta, vec![128, 64, 32, 128]).unwrap();
         assert_eq!(image[(0, 0)], image::Rgba([64, 128, 255, 128]));
+    }
+
+    #[tokio::test]
+    async fn beacon_busy_transition_reports_physical_activity() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("beacon.sock");
+        let listener = std::os::unix::net::UnixListener::bind(&path).unwrap();
+        let frames = [
+            crate::input_beacon::BeaconFrame {
+                event: crate::input_beacon::BeaconEvent::State,
+                busy: false,
+                monitored: 1,
+                timestamp_ns: 1,
+            },
+            crate::input_beacon::BeaconFrame {
+                event: crate::input_beacon::BeaconEvent::State,
+                busy: true,
+                monitored: 1,
+                timestamp_ns: 2,
+            },
+            crate::input_beacon::BeaconFrame {
+                event: crate::input_beacon::BeaconEvent::State,
+                busy: true,
+                monitored: 1,
+                timestamp_ns: 3,
+            },
+        ];
+        let bytes: Vec<u8> = frames.iter().flat_map(|frame| frame.encode()).collect();
+        let thread = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let _ = stream.write_all(&bytes);
+        });
+        let mut desktop = desktop();
+        desktop.beacon_socket = Some(path);
+        assert!(desktop.caps().physical_input_monitoring);
+        let mut events = desktop.input_events();
+        for _ in 0..2 {
+            let event = tokio::time::timeout(Duration::from_secs(2), events.next())
+                .await
+                .unwrap()
+                .unwrap()
+                .unwrap();
+            assert_eq!(event.source, InputSource::Physical);
+            assert!(matches!(event.kind, InputKind::Activity));
+        }
+        thread.join().unwrap();
+    }
+
+    #[tokio::test]
+    async fn beacon_escape_events_report_physical_escape_presses() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("beacon.sock");
+        let listener = std::os::unix::net::UnixListener::bind(&path).unwrap();
+        let frames = [
+            crate::input_beacon::BeaconFrame {
+                event: crate::input_beacon::BeaconEvent::Other(200),
+                busy: false,
+                monitored: 1,
+                timestamp_ns: 1,
+            },
+            crate::input_beacon::BeaconFrame {
+                event: crate::input_beacon::BeaconEvent::EscapePress,
+                busy: true,
+                monitored: 1,
+                timestamp_ns: 2,
+            },
+            crate::input_beacon::BeaconFrame {
+                event: crate::input_beacon::BeaconEvent::EscapePress,
+                busy: true,
+                monitored: 1,
+                timestamp_ns: 3,
+            },
+        ];
+        let bytes: Vec<u8> = frames.iter().flat_map(|frame| frame.encode()).collect();
+        let thread = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let _ = stream.write_all(&bytes);
+        });
+        let mut desktop = desktop();
+        desktop.beacon_socket = Some(path);
+        let mut events = desktop.input_events();
+        for _ in 0..2 {
+            let event = tokio::time::timeout(Duration::from_secs(2), events.next())
+                .await
+                .unwrap()
+                .unwrap()
+                .unwrap();
+            assert_eq!(event.source, InputSource::Physical);
+            assert!(matches!(
+                event.kind,
+                InputKind::Key { ref key, pressed: true } if key == "Escape"
+            ));
+        }
+        thread.join().unwrap();
     }
 
     #[test]
@@ -2386,6 +2606,7 @@ mod tests {
             input: None,
             input_reason: None,
             refresh_outputs: false,
+            beacon_socket: None,
         };
         assert_eq!(desktop.native_to_logical(100, 50).unwrap(), (100.0, 50.0));
         let (x, y) = desktop.native_to_logical(2400 + 720, 1280).unwrap();

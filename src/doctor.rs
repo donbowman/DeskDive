@@ -162,13 +162,13 @@ fn extensions(report: &mut Report) {
     }
 }
 
-/// Wayland has no X11 extensions to probe and no native overlay yet, so it
-/// reports the parts that exist and says plainly which do not.
+/// Wayland has no X11 extensions to probe, so it checks capture, the input
+/// beacon and input injection directly and says plainly what is missing.
 #[cfg(target_os = "linux")]
 async fn wayland_display(report: &mut Report) -> Result<(), super::Error> {
     use deskdive::session::Session;
     #[cfg(feature = "wayland")]
-    {
+    let beacon_probe = {
         use deskdive::desktop::wayland::CaptureTool;
         if CaptureTool::detect() == CaptureTool::KWin {
             let registration = deskdive::desktop::kwin::inspect_current();
@@ -179,7 +179,36 @@ async fn wayland_display(report: &mut Report) -> Result<(), super::Error> {
                 registration.fix.unwrap_or_default(),
             );
         }
-    }
+        let probe = deskdive::input_beacon::probe();
+        match &probe {
+            Ok(snapshot) if snapshot.monitored > 0 => report.check(
+                "Input beacon",
+                true,
+                format!(
+                    "connected at {} ({} physical input devices)",
+                    snapshot.path.display(),
+                    snapshot.monitored
+                ),
+                "",
+            ),
+            Ok(snapshot) => report.check(
+                "Input beacon",
+                false,
+                format!(
+                    "connected at {} but monitors 0 physical input devices",
+                    snapshot.path.display()
+                ),
+                "check read access to /dev/input/event* or rerun deskdive register --input-beacon --no-root",
+            ),
+            Err(error) => report.check(
+                "Input beacon",
+                false,
+                error.clone(),
+                "run deskdive register --input-beacon (or --no-root if you manage /dev/input access yourself)",
+            ),
+        }
+        probe
+    };
     let fix = "install a Wayland capture tool (grim on wlroots, or spectacle on KDE Plasma); on KDE run deskdive register";
     let desktop = match deskdive::desktop::desktop_for(Session::Wayland) {
         Ok(desktop) => desktop,
@@ -239,7 +268,7 @@ async fn wayland_display(report: &mut Report) -> Result<(), super::Error> {
             status.pointer_detail.clone()
         };
         let fix = if disabled_by_default {
-            "Wayland input is experimental and disabled by default because physical input takeover is not detected; set DESKDIVE_WAYLAND_INPUT=1 to opt in"
+            "Wayland input is experimental and disabled by default; install the input beacon with deskdive register --input-beacon and set DESKDIVE_WAYLAND_INPUT=1 to opt in"
         } else {
             "on KDE run deskdive register --overwrite and restart DeskDive; otherwise use --session x11 to drive XWayland windows only"
         };
@@ -268,12 +297,36 @@ async fn wayland_display(report: &mut Report) -> Result<(), super::Error> {
             "use --session x11 to drive XWayland windows only",
         );
     }
-    report.check(
-        "Physical input monitoring",
-        false,
-        "not available on Wayland yet; physical takeover is not detected",
-        "use --session x11 to drive XWayland windows only",
-    );
+    let physical = caps.physical_input_monitoring;
+    #[cfg(feature = "wayland")]
+    let detail = if physical {
+        beacon_probe
+            .as_ref()
+            .ok()
+            .filter(|snapshot| snapshot.monitored > 0)
+            .map(|snapshot| {
+                format!(
+                    "via deskdive-input-beacon at {} ({} physical input devices)",
+                    snapshot.path.display(),
+                    snapshot.monitored
+                )
+            })
+            .unwrap_or_else(|| "via deskdive-input-beacon".into())
+    } else {
+        "not available; physical takeover is not detected".to_owned()
+    };
+    #[cfg(not(feature = "wayland"))]
+    let detail = if physical {
+        "via deskdive-input-beacon".to_owned()
+    } else {
+        "not available; physical takeover is not detected".to_owned()
+    };
+    let fix = if physical {
+        ""
+    } else {
+        "install the input beacon with deskdive register --input-beacon (or --no-root if you manage /dev/input access yourself); use --session x11 to drive XWayland windows only"
+    };
+    report.check("Physical input monitoring", physical, detail, fix);
     Ok(())
 }
 

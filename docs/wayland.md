@@ -13,6 +13,9 @@ deskdive run --session wayland                  # choose explicitly (also: --ses
 DESKDIVE_SESSION=x11 deskdive run               # override from environment
 deskdive run --forget-session                   # clear a remembered choice
 deskdive mcp --print-config --session wayland   # keep --session in the printed MCP command
+deskdive register                               # KDE Plasma: authorize KWin ScreenShot2 + fake-input
+deskdive register --input-beacon                # install the physical input safety beacon (system service)
+deskdive register --input-beacon --no-root      # install the beacon as a systemd user service
 ```
 
 ## Native Wayland status (`--features wayland`)
@@ -26,7 +29,9 @@ cargo install --locked --features wayland --git https://github.com/lymvista/Desk
 Current native Wayland capabilities:
 
 - **Screen capture**: Supported via `grim` on wlroots compositors (such as Sway and Hyprland) and via KWin's `org.kde.KWin.ScreenShot2` interface on KDE Plasma (with `spectacle` as a startup or runtime fallback). KDE captures each output at its native pixel resolution and reports its real scale factor.
-- **KDE Plasma registration**: Run `deskdive register` once (or `deskdive register --overwrite` to update an existing entry while keeping unrelated keys) so KWin authorizes `ScreenShot2` in `~/.local/share/applications/deskdive.desktop`. `deskdive doctor` checks whether the entry is present without modifying it.
-- **Read-only safety guardrail**: Native Wayland pointer/keyboard injection and native Wayland HUD rendering are not merged on `main` yet (slated for `v0.4.0`). Because DeskDive cannot show a local `Confirm` overlay or let physical input take back control on native Wayland without input control, sessions without input support refuse desktop-mutating actions (clicks, typing, opening URLs, launching apps, and focusing windows) and allow only screen observation, annotation, waiting, and stopping.
+- **KDE Plasma registration**: Run `deskdive register` once (or `deskdive register --overwrite` to update an existing entry while keeping unrelated keys) so KWin authorizes both `ScreenShot2` and `org_kde_kwin_fake_input` in `~/.local/share/applications/deskdive.desktop`. `deskdive doctor` checks whether the entry is present without modifying it.
+- **KDE Plasma input injection**: Pointer moves, clicks, scrolling, key chords and text input use KWin's `org_kde_kwin_fake_input` interface when the desktop entry declares `X-KDE-Wayland-Interfaces=org_kde_kwin_fake_input`. It is disabled by default; set `DESKDIVE_WAYLAND_INPUT=1` to opt in to experimental Wayland input for testing. Never enable it while destructive-action confirmation matters, because synthetic input cannot be distinguished from physical clicks on a HUD yet.
+- **Physical input takeover and double-Escape**: Install the optional safety beacon with `deskdive register --input-beacon` (system service via `sudo`; systemd runs it as a dynamic user in the `input` group with no capabilities) or `deskdive register --input-beacon --no-root` (user service using device permissions you already have or arranged out of band). The beacon watches physical `evdev` devices and publishes only FREE/BUSY state and physical Escape presses (for the double-Escape emergency stop); it never exposes other keycodes or pointer coordinates. `deskdive doctor` reports beacon health and device access.
+- **Read-only safety guardrail**: Native Wayland HUD rendering is not merged on `main` yet (slated for `v0.4.0`). Because DeskDive cannot show a local `Confirm` overlay on native Wayland without the HUD, sessions without input support refuse desktop-mutating actions (clicks, typing, opening URLs, launching apps, and focusing windows) and allow only screen observation, annotation, waiting, and stopping.
 
-Until native Wayland HUD and input support ship, Wayland desktops that provide XWayland continue to use XWayland by default (`deskdive doctor` reports which path is active). Pass `--session wayland` to test native Wayland capture directly.
+Until native Wayland HUD support ships, Wayland desktops that provide XWayland continue to use XWayland by default (`deskdive doctor` reports which path is active). Pass `--session wayland` to test native Wayland capture directly.

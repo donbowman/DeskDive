@@ -70,11 +70,21 @@ pub fn platform_desktop() -> Result<Arc<dyn DesktopBackend>, DesktopError> {
                 let desktop = desktop_for(control.backend)?;
                 if control.backend == crate::session::Session::Wayland {
                     if desktop.capabilities().input_injection {
-                        tracing::warn!(
-                            "Wayland input injection is active, but physical input takeover and \
-                             double-Escape are not monitored on native Wayland yet; use the HUD \
-                             Stop button or cancel the action to release held inputs."
-                        );
+                        if desktop.capabilities().physical_input_monitoring {
+                            tracing::warn!(
+                                "Wayland input injection is active with the physical input beacon \
+                                 (physical takeover and double-Escape are monitored), but synthetic \
+                                 input cannot be distinguished from physical clicks on the HUD \
+                                 Confirm control yet; use the HUD Stop button or cancel the action \
+                                 to release held inputs."
+                            );
+                        } else {
+                            tracing::warn!(
+                                "Wayland input injection is active, but physical input takeover and \
+                                 double-Escape are not monitored on native Wayland yet; use the HUD \
+                                 Stop button or cancel the action to release held inputs."
+                            );
+                        }
                     } else {
                         tracing::warn!(
                             "Wayland support is in development: screen capture works, \
@@ -264,6 +274,9 @@ pub enum InputKind {
         key: String,
         pressed: bool,
     },
+    /// Coarse physical input activity reported by the evdev safety beacon.
+    /// It carries no keycode or coordinates, so it only triggers takeover.
+    Activity,
 }
 
 /// Separate pointer and keyboard readiness for a backend that can report

@@ -154,7 +154,6 @@ DeskDive 默认模式（`motor = "direct"`、`verify = "os"`）**不依赖 CUDA*
 
 ---
 
-
 ## 在 Coding Agent 中接入 MCP
 
 `deskdive mcp` 通过标准输入输出提供换行分隔 JSON-RPC 服务（也可传 `deskdive mcp --headless` 参数，可在不弹悬浮条的情况下保留桌面工具）。先执行 `deskdive mcp --print-config` 拿到实际可执行文件路径，再按宿主粘贴最小片段。

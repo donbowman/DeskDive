@@ -358,6 +358,44 @@ async fn only_physical_motion_over_the_deadband_cancels_even_a_blocked_actuator(
     assert!(io.applied.lock().unwrap().is_empty());
 }
 
+#[tokio::test]
+async fn beacon_activity_pauses_running_and_leaves_review_alone() {
+    let io = Arc::new(Harness::default());
+    let control = io.start().await;
+    io.physical(InputKind::Activity);
+    assert_eq!(control.status().await.unwrap().state, SessionState::Ready);
+
+    let id = review(&control, delete()).await;
+    io.physical(InputKind::Activity);
+    let status = control.status().await.unwrap();
+    assert_eq!(status.state, SessionState::Reviewing);
+    assert_eq!(status.review_id, Some(id));
+    control.cancel_review(id).await.unwrap();
+    control.resume().await.unwrap();
+
+    submit(
+        &control,
+        Update::Ready(Action::Circle {
+            center: NormPoint { x: 0.5, y: 0.25 },
+            radius_px: 8.,
+        }),
+    )
+    .await
+    .unwrap();
+    let active = control.clone();
+    let pending =
+        tokio::spawn(
+            async move { submit(&active, Update::Ready(Action::Text("slow".into()))).await },
+        );
+    until_logged(&io, "holding").await;
+    io.physical(InputKind::Activity);
+    let paused = until_state(&control, SessionState::Paused).await;
+    assert!(paused.generation_id > 0);
+    assert!(io.tokens.lock().unwrap()[0].is_cancelled());
+    assert!(io.trace.lock().unwrap().contains(&"release"));
+    assert!(pending.await.unwrap().is_err());
+}
+
 fn key(key: &str) -> InputKind {
     InputKind::Key {
         key: key.into(),

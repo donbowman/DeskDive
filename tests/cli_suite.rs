@@ -654,6 +654,99 @@ fn register_command_writes_merges_and_requires_overwrite() {
     );
 }
 
+#[cfg(all(target_os = "linux", feature = "wayland"))]
+#[test]
+fn register_input_beacon_user_mode_installs_without_root() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let root = tempfile::tempdir().unwrap();
+    let home = root.path().join("home");
+    let bin = root.path().join("bin");
+    let path = root.path().join("path");
+    std::fs::create_dir_all(&home).unwrap();
+    std::fs::create_dir_all(&bin).unwrap();
+    std::fs::create_dir_all(&path).unwrap();
+    let exe = bin.join("deskdive");
+    std::fs::copy(BIN, &exe).unwrap();
+    let beacon = bin.join("deskdive-input-beacon");
+    std::fs::write(&beacon, b"beacon binary fixture").unwrap();
+    std::fs::set_permissions(&beacon, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    let calls = root.path().join("systemctl.calls");
+    let systemctl = path.join("systemctl");
+    std::fs::write(
+        &systemctl,
+        format!(
+            r#"#!/bin/sh
+printf '%s\n' "$*" >> '{}'
+exit 0
+"#,
+            calls.display()
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&systemctl, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let kbuild = path.join("kbuildsycoca6");
+    std::fs::write(&kbuild, "#!/bin/sh\nexit 0\n").unwrap();
+    std::fs::set_permissions(&kbuild, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    let run = |args: &[&str]| {
+        Command::new(&exe)
+            .args(args)
+            .env("HOME", &home)
+            .env("XDG_RUNTIME_DIR", home.join("run"))
+            .env("XDG_DATA_HOME", home.join(".local/share"))
+            .env("PATH", &path)
+            .env_remove("DISPLAY")
+            .env_remove("WAYLAND_DISPLAY")
+            .env_remove("DESKDIVE_SESSION")
+            .output()
+            .unwrap()
+    };
+
+    let missing = run(&["register", "--no-root"]);
+    assert!(!missing.status.success(), "{missing:?}");
+
+    let output = run(&["register", "--input-beacon", "--no-root"]);
+    assert!(
+        output.status.success(),
+        "stdout: {}
+stderr: {}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(stdout.contains("Installed input beacon at"), "{stdout}");
+    let installed = home.join(".local/libexec/deskdive-input-beacon");
+    assert_eq!(std::fs::read(&installed).unwrap(), b"beacon binary fixture");
+    let unit = home.join(".config/systemd/user/deskdive-input-beacon.service");
+    let content = std::fs::read_to_string(&unit).unwrap();
+    assert!(
+        content.contains(
+            "ExecStart=%h/.local/libexec/deskdive-input-beacon --socket %t/deskdive/beacon.sock"
+        ),
+        "{content}"
+    );
+    assert!(!content.contains("DynamicUser"), "{content}");
+    assert!(!content.contains("AmbientCapabilities"), "{content}");
+    let calls = std::fs::read_to_string(&calls).unwrap();
+    assert!(calls.contains("--user daemon-reload"), "{calls}");
+    assert!(
+        calls.contains("--user enable deskdive-input-beacon.service"),
+        "{calls}"
+    );
+    assert!(
+        calls.contains("--user restart deskdive-input-beacon.service"),
+        "{calls}"
+    );
+    assert!(
+        !home
+            .join(".local/share/applications/deskdive.desktop")
+            .exists(),
+        "beacon installation must not write a KDE desktop entry"
+    );
+}
+
 /// Runs `deskdive <args>` on a real pseudo-terminal, so stdin and stderr are
 /// terminals. None when `script` (util-linux) is not installed.
 #[cfg(target_os = "linux")]
