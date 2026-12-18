@@ -95,6 +95,79 @@ async fn apply(
 }
 
 #[tokio::test]
+async fn region_observation_crops_native_pixels_and_resolves_crop_relative_points() {
+    let d = FakeDesktop::with_monitors(displays()).unwrap();
+    let mut frame = image::RgbaImage::new(350, 175);
+    frame.put_pixel(200, 62, image::Rgba([10, 20, 30, 255]));
+    d.set_frame(frame).unwrap();
+    let region = NormRect {
+        x: 0.25,
+        y: 0.25,
+        width: 0.5,
+        height: 0.5,
+    };
+    let obs = d
+        .observe(CaptureRequest {
+            monitor_id: Some("right".into()),
+            max_size: None,
+            region: Some(region),
+        })
+        .await
+        .unwrap();
+    let expected = Rect {
+        x: 50,
+        y: 37,
+        width: 100,
+        height: 76,
+    };
+    assert_eq!(obs.bounds, expected);
+    assert_eq!(obs.frame.dimensions(), (100, 76));
+    assert_eq!(obs.frame.get_pixel(0, 0).0, [10, 20, 30, 255]);
+    assert!(obs.pointer.is_none());
+    apply(&d, obs.observation_id, Primitive::Move { point: START })
+        .await
+        .unwrap();
+    let full = d.observe(Default::default()).await.unwrap();
+    assert_eq!(
+        full.bounds,
+        Rect {
+            x: -150,
+            y: -25,
+            width: 350,
+            height: 175
+        }
+    );
+    assert_eq!(
+        full.pointer.unwrap().point.to_pixel(full.bounds).unwrap(),
+        (50, 37)
+    );
+    let scaled = d
+        .observe(CaptureRequest {
+            monitor_id: Some("right".into()),
+            max_size: Some((50, 50)),
+            region: Some(region),
+        })
+        .await
+        .unwrap();
+    assert_eq!(scaled.bounds, expected);
+    assert_eq!(scaled.frame.dimensions(), (50, 38));
+    assert!(matches!(
+        d.observe(CaptureRequest {
+            monitor_id: Some("right".into()),
+            max_size: None,
+            region: Some(NormRect {
+                x: 0.8,
+                y: 0.0,
+                width: 0.5,
+                height: 0.5,
+            }),
+        })
+        .await,
+        Err(DesktopError::InvalidInput(_))
+    ));
+}
+
+#[tokio::test]
 async fn cropped_observation_keeps_original_bounds_and_expires_on_dpi_change() {
     let d = FakeDesktop::with_monitors(displays()).unwrap();
     let mut frame = image::RgbaImage::new(350, 175);
@@ -103,6 +176,7 @@ async fn cropped_observation_keeps_original_bounds_and_expires_on_dpi_change() {
     let mut req = CaptureRequest {
         monitor_id: Some("right".into()),
         max_size: None,
+        region: None,
     };
     let full = d.observe(req.clone()).await.unwrap();
     assert_eq!(full.frame.get_pixel(0, 0).0, [40, 80, 120, 255]);
@@ -593,6 +667,7 @@ mod wayland_tests {
             .observe(CaptureRequest {
                 monitor_id: None,
                 max_size: Some((480, 270)),
+                region: None,
             })
             .await
             .unwrap();
@@ -677,6 +752,7 @@ mod x11_tests {
             .observe(CaptureRequest {
                 monitor_id: None,
                 max_size: Some((480, 270)),
+                region: None,
             })
             .await
             .unwrap();
@@ -884,6 +960,7 @@ mod x11_tests {
             .observe(CaptureRequest {
                 monitor_id: Some("right".into()),
                 max_size: Some((280, 300)),
+                region: None,
             })
             .await
             .unwrap();

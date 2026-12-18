@@ -1,4 +1,4 @@
-use super::{DesktopError, MonitorInfo, NormPoint, Rect};
+use super::{DesktopError, MonitorInfo, NormPoint, NormRect, Rect};
 
 /// Logical coordinates are local to one monitor. Dividing global offsets by a
 /// monitor's scale would move the origin at every mixed-DPI boundary.
@@ -32,6 +32,59 @@ impl Rect {
             && y >= self.y
             && x.abs_diff(self.x) < self.width
             && y.abs_diff(self.y) < self.height
+    }
+}
+
+impl NormRect {
+    pub fn validate(self) -> Result<(), DesktopError> {
+        let values = [self.x, self.y, self.width, self.height];
+        if values.iter().any(|value| !value.is_finite())
+            || self.x < 0.0
+            || self.y < 0.0
+            || self.x >= 1.0
+            || self.y >= 1.0
+            || self.width <= 0.0
+            || self.height <= 0.0
+            || self.x + self.width > 1.0 + 1e-9
+            || self.y + self.height > 1.0 + 1e-9
+        {
+            return Err(DesktopError::InvalidInput(format!("region {self:?}")));
+        }
+        Ok(())
+    }
+
+    /// Crop bounds inside a validated source rectangle. Fractions are measured
+    /// from the rectangle's top-left, with the right and bottom edges rounded
+    /// outward so thin regions keep at least one pixel.
+    pub fn to_rect(self, bounds: Rect) -> Result<Rect, DesktopError> {
+        self.validate()?;
+        bounds.validate()?;
+        let left = (self.x * f64::from(bounds.width))
+            .floor()
+            .clamp(0.0, f64::from(bounds.width - 1)) as u32;
+        let top = (self.y * f64::from(bounds.height))
+            .floor()
+            .clamp(0.0, f64::from(bounds.height - 1)) as u32;
+        let right = ((self.x + self.width) * f64::from(bounds.width))
+            .ceil()
+            .clamp(f64::from(left + 1), f64::from(bounds.width)) as u32;
+        let bottom = ((self.y + self.height) * f64::from(bounds.height))
+            .ceil()
+            .clamp(f64::from(top + 1), f64::from(bounds.height)) as u32;
+        let x = bounds
+            .x
+            .checked_add_unsigned(left)
+            .ok_or_else(|| DesktopError::InvalidInput(format!("region {:?}", self)))?;
+        let y = bounds
+            .y
+            .checked_add_unsigned(top)
+            .ok_or_else(|| DesktopError::InvalidInput(format!("region {:?}", self)))?;
+        Ok(Rect {
+            x,
+            y,
+            width: right - left,
+            height: bottom - top,
+        })
     }
 }
 
@@ -207,6 +260,71 @@ mod tests {
                 .to_pixel(Rect { width: 0, ..b })
                 .is_err()
         );
+    }
+
+    #[test]
+    fn normalized_regions_crop_native_bounds_and_reject_invalid_values() {
+        let bounds = Rect {
+            x: -100,
+            y: 20,
+            width: 400,
+            height: 200,
+        };
+        let region = NormRect {
+            x: 0.25,
+            y: 0.25,
+            width: 0.5,
+            height: 0.5,
+        };
+        assert_eq!(
+            region.to_rect(bounds).unwrap(),
+            Rect {
+                x: 0,
+                y: 70,
+                width: 200,
+                height: 100
+            }
+        );
+        assert_eq!(
+            NormRect {
+                x: 0.0,
+                y: 0.0,
+                width: 1.0,
+                height: 1.0
+            }
+            .to_rect(bounds)
+            .unwrap(),
+            bounds
+        );
+        for bad in [
+            NormRect {
+                x: 0.8,
+                y: 0.0,
+                width: 0.5,
+                height: 0.5,
+            },
+            NormRect {
+                x: 0.0,
+                y: 0.0,
+                width: 0.0,
+                height: 0.5,
+            },
+            NormRect {
+                x: 0.0,
+                y: 0.0,
+                width: 0.5,
+                height: f64::NAN,
+            },
+            NormRect {
+                x: -0.1,
+                y: 0.0,
+                width: 0.5,
+                height: 0.5,
+            },
+        ] {
+            assert!(bad.validate().is_err(), "{bad:?}");
+            assert!(bad.to_rect(bounds).is_err(), "{bad:?}");
+        }
     }
 
     #[test]

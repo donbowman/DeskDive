@@ -183,12 +183,23 @@ impl Work {
                 None,
             ));
         }
-        if matches!(update, Update::Ready(Action::Inspect { target: None })) {
+        if let Update::Ready(Action::Inspect {
+            target: None,
+            region,
+        }) = &update
+        {
+            if let Some(region) = *region {
+                region.validate().map_err(|_| {
+                    ControlError::InvalidRequest(
+                        "region must have positive width/height inside [0,1] screen fractions"
+                            .into(),
+                    )
+                })?;
+            }
+            let mut request = self.capture_request.clone();
+            request.region = *region;
             let started_at = Instant::now();
-            let observation_id = self
-                .capture(self.capture_request.clone())
-                .await?
-                .observation_id;
+            let observation_id = self.capture(request).await?.observation_id;
             return Ok(executed(
                 Receipt {
                     observation_id,

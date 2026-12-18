@@ -414,6 +414,7 @@ impl Owner {
         self.active_command = None;
         self.hud_command = None;
         self.review_observation = None;
+        self.capture_request.region = self.config.capture.region;
         self.instant_turn = false;
         self.audio_queue.clear();
         self.takeover_until = None;
@@ -699,6 +700,19 @@ impl Owner {
         if let Some(rejected) = self.reject(&envelope, &update) {
             self.respond(reply, rejected);
             return;
+        }
+        if let Update::Ready(Action::Inspect { target, region }) = &update {
+            let invalid = if target.is_some() && region.is_some() {
+                Some("inspect accepts target or region, not both")
+            } else if region.is_some_and(|region| region.validate().is_err()) {
+                Some("region must have positive width/height inside [0,1] screen fractions")
+            } else {
+                None
+            };
+            if let Some(reason) = invalid {
+                self.respond(reply, Err(ControlError::InvalidRequest(reason.into())));
+                return;
+            }
         }
         if !self.desktop.capabilities().capture
             && !matches!(update, Update::Ready(Action::Stop) | Update::Cancelled(_))

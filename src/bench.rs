@@ -590,6 +590,7 @@ fn gui_tasks() -> impl Iterator<Item = (&'static str, Action)> {
                 "inspect",
                 Action::Inspect {
                     target: Some(Target::Point(point)),
+                    region: None,
                 },
             ),
             (
@@ -872,7 +873,13 @@ mod tests {
         let tasks: Vec<_> = gui_tasks().collect();
         assert_eq!(tasks.len(), 20);
         for sequence in tasks.as_chunks::<4>().0 {
-            assert!(matches!(sequence[0].1, Action::Inspect { target: Some(_) }));
+            assert!(matches!(
+                sequence[0].1,
+                Action::Inspect {
+                    target: Some(_),
+                    ..
+                }
+            ));
             assert!(matches!(sequence[1].1, Action::Move { .. }));
             assert!(matches!(sequence[2].1, Action::Circle { .. }));
             assert!(matches!(sequence[3].1, Action::Clear));
