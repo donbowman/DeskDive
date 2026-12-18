@@ -25,6 +25,7 @@ pub(super) struct Responses {
     transport: Transport,
     model: String,
     reasoning_effort: Option<String>,
+    image_limit: u32,
     sessions: Arc<Mutex<HashMap<String, Session>>>,
 }
 
@@ -327,6 +328,7 @@ impl Responses {
         api_key: Option<&str>,
         motor: super::MotorMode,
     ) -> Result<Self, ModelError> {
+        let image_limit = media::resolve_image_limit(profile.image_limit)?;
         let transport = Transport::new(profile.endpoint_url()?, api_key, "authorization")?;
         if transport.websocket() {
             return Err(ModelError::Config(
@@ -338,6 +340,7 @@ impl Responses {
             transport,
             model: profile.model.as_deref().unwrap_or("gpt-4o-mini").into(),
             reasoning_effort: profile.reasoning_effort.clone(),
+            image_limit,
             sessions: Arc::default(),
         })
     }
@@ -500,7 +503,7 @@ impl Brain for Responses {
                 if let Some((observation, revision)) = screen.take() {
                     scene.observation_id = Some(observation.observation_id);
                     scene.revision = revision;
-                    let data = media::jpeg(observation.frame, 512).await?;
+                    let data = media::jpeg(observation.frame, client.image_limit).await?;
                     content.push(json!({"type":"input_image",
                         "image_url":format!("data:image/jpeg;base64,{data}")}));
                 }

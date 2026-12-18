@@ -222,6 +222,8 @@ pub struct ProfileConfig {
     pub api_key_env: Option<String>,
     pub thinking: Option<bool>,
     pub reasoning_effort: Option<String>,
+    /// Longest-edge pixel limit for screenshots sent to the model.
+    pub image_limit: Option<u32>,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -261,12 +263,14 @@ mod tests {
             adapter = "aggregate"
             endpoint = "https://router.example.com/v1"
             api_key_env = "DESKDIVE_ROUTER_KEY"
+            image_limit = 2048
             "#,
         )
         .unwrap();
 
         let profile = &config.profiles[&config.routing.brain];
         assert_eq!(profile.adapter, "aggregate");
+        assert_eq!(profile.image_limit, Some(2048));
         assert_eq!(profile.api_key_env.as_deref(), Some("DESKDIVE_ROUTER_KEY"));
         assert_eq!(config.routing.motor, "direct");
     }

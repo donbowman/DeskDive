@@ -88,6 +88,7 @@ impl RoutingConfig {
 }
 
 fn validate(profile: &ProfileConfig) -> Result<(), ModelError> {
+    super::brain::media::resolve_image_limit(profile.image_limit)?;
     if let Some(name) = &profile.api_key_env
         && (name.is_empty()
             || name.starts_with(|c: char| c.is_ascii_digit())
@@ -137,6 +138,7 @@ impl ProfileConfig {
             api_key_env: None,
             thinking: None,
             reasoning_effort: None,
+            image_limit: None,
         }
     }
 

@@ -2232,6 +2232,7 @@ async fn duplex_speech_keeps_bounded_deadline_and_passthrough_ignores_idle_deadl
             api_key_env: None,
             thinking: None,
             reasoning_effort: None,
+            image_limit: None,
         },
         None,
     )

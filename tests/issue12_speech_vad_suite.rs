@@ -29,6 +29,7 @@ async fn local_base() -> (Arc<dyn Speech>, TcpListener) {
         api_key_env: None,
         thinking: None,
         reasoning_effort: None,
+        image_limit: None,
     };
     (speech::build(&profile, None).unwrap(), listener)
 }
