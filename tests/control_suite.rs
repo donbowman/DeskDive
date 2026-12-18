@@ -67,6 +67,7 @@ async fn capture_excludes_the_hud_and_restores_even_after_a_backend_error() {
         .observe(CaptureRequest {
             monitor_id: Some("missing".into()),
             max_size: None,
+            region: None,
         })
         .await;
     assert!(matches!(
@@ -943,7 +944,13 @@ async fn fourth_brain_click_or_text_is_blocked_and_a_different_action_can_execut
             ));
             assert_eq!(io.applied.lock().unwrap().len(), index + 1);
         }
-        for action in [Action::Inspect { target: None }, Action::Clear] {
+        for action in [
+            Action::Inspect {
+                target: None,
+                region: None,
+            },
+            Action::Clear,
+        ] {
             assert!(matches!(
                 brain_submit(&io, &control, Update::Ready(action)).await,
                 ResultMsg::Executed { .. }
@@ -1840,6 +1847,7 @@ async fn locate_is_read_only_and_scene_deltas_append_until_a_clear() {
         &control,
         Update::Ready(Action::Inspect {
             target: Some(Target::Query("icon".into())),
+            region: None,
         }),
     )
     .await
@@ -1871,6 +1879,83 @@ async fn locate_is_read_only_and_scene_deltas_append_until_a_clear() {
         .unwrap();
     assert!(io.scenes.lock().unwrap().last().unwrap().shapes.is_empty());
     assert!(io.applied.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn inspect_region_captures_the_crop_and_inspect_without_region_resets_it() {
+    let io = Arc::new(Harness::default());
+    let control = io.start().await;
+    let region = NormRect {
+        x: 0.75,
+        y: 0.0,
+        width: 0.25,
+        height: 0.1,
+    };
+    let status = control.status().await.unwrap();
+    let result = control
+        .submit(
+            envelope(&status),
+            Update::Ready(Action::Inspect {
+                target: None,
+                region: Some(region),
+            }),
+        )
+        .await
+        .unwrap();
+    assert!(matches!(result, ResultMsg::Executed { .. }));
+    let after = control.status().await.unwrap();
+    assert_ne!(after.observation_id, status.observation_id);
+    {
+        let requests = io.requests.lock().unwrap();
+        let last = requests.last().unwrap();
+        assert_eq!(last.region, Some(region));
+    }
+    let result = control
+        .submit(
+            envelope(&after),
+            Update::Ready(Action::Inspect {
+                target: None,
+                region: None,
+            }),
+        )
+        .await
+        .unwrap();
+    assert!(matches!(result, ResultMsg::Executed { .. }));
+    assert_eq!(io.requests.lock().unwrap().last().unwrap().region, None);
+}
+
+#[tokio::test]
+async fn instant_command_after_cropped_inspect_resets_to_the_full_capture() {
+    let io = Arc::new(Harness::default());
+    let control = io.start().await;
+    let region = NormRect {
+        x: 0.75,
+        y: 0.0,
+        width: 0.25,
+        height: 0.1,
+    };
+    let status = control.status().await.unwrap();
+    control
+        .submit(
+            envelope(&status),
+            Update::Ready(Action::Inspect {
+                target: None,
+                region: Some(region),
+            }),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        io.requests.lock().unwrap().last().unwrap().region,
+        Some(region)
+    );
+    control.command("scroll down".into()).await.unwrap();
+    assert_eq!(io.requests.lock().unwrap().last().unwrap().region, None);
+    assert!(matches!(
+        io.applied.lock().unwrap().as_slice(),
+        [(_, Primitive::Scroll { target, delta: -3 })]
+            if *target == NormPoint { x: 0.5, y: 0.5 }
+    ));
 }
 
 #[tokio::test]

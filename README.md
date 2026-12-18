@@ -172,7 +172,7 @@ DeskDive's default runtime (`motor = "direct"`, `verify = "os"`) has **zero CUDA
 
 | MCP tool | Purpose |
 | --- | --- |
-| `desktop_observe` | Capture a HUD-excluded PNG screenshot and display geometry (`monitor_id`, `max_size` optional). |
+| `desktop_observe` | Capture a HUD-excluded PNG screenshot and display geometry (`monitor_id`, `max_size`, and normalized `region` optional). |
 | `desktop_act` | Submit one pointer/key/wait action or semantic update (`envelope` fences stale coordinates; destructive clicks pause at `Confirm`). |
 | `overlay_annotate` | Draw temporary click-through highlights (`circle`, `box`, `arrow`, `label`) or clear the canvas with an empty list. |
 | `session_status` | Read the current control state (`Active`, `Paused`, `Reviewing`, etc.) and revision counters. |

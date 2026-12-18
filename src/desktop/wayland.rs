@@ -860,6 +860,16 @@ struct MonitorFact {
     scale: f64,
 }
 
+fn snap_ceil(value: f64) -> f64 {
+    const EPSILON: f64 = 1e-6;
+    let rounded = value.round();
+    if (value - rounded).abs() <= EPSILON {
+        rounded
+    } else {
+        value.ceil()
+    }
+}
+
 fn place_monitors(mut facts: Vec<MonitorFact>) -> Result<Vec<WaylandMonitor>, DesktopError> {
     if facts.is_empty() {
         return Err(DesktopError::Unavailable("no Wayland monitors".into()));
@@ -868,7 +878,7 @@ fn place_monitors(mut facts: Vec<MonitorFact>) -> Result<Vec<WaylandMonitor>, De
     let top = facts.iter().map(|f| f.logical.y).min().unwrap();
     let mut peak_x = 0.0_f64;
     let mut peak_y = 0.0_f64;
-    for fact in &facts {
+    for fact in &mut facts {
         if !fact.scale.is_finite() || fact.scale <= 0.0 {
             return Err(DesktopError::Backend(format!(
                 "monitor {} has invalid scale {}",
@@ -881,12 +891,17 @@ fn place_monitors(mut facts: Vec<MonitorFact>) -> Result<Vec<WaylandMonitor>, De
                 fact.name
             )));
         }
-        peak_x = peak_x
-            .max(fact.scale)
-            .max(f64::from(fact.native.0) / f64::from(fact.logical.width));
-        peak_y = peak_y
-            .max(fact.scale)
-            .max(f64::from(fact.native.1) / f64::from(fact.logical.height));
+        fact.scale =
+            kwin::nominal_scale(fact.logical, fact.native, Some(fact.scale)).map_err(|error| {
+                match error {
+                    DesktopError::Backend(message) => {
+                        DesktopError::Backend(format!("monitor {}: {message}", fact.name))
+                    }
+                    other => other,
+                }
+            })?;
+        peak_x = peak_x.max(fact.scale);
+        peak_y = peak_y.max(fact.scale);
     }
     if !peak_x.is_finite() || !peak_y.is_finite() || peak_x <= 0.0 || peak_y <= 0.0 {
         return Err(DesktopError::Backend("invalid monitor scale factor".into()));
@@ -904,9 +919,10 @@ fn place_monitors(mut facts: Vec<MonitorFact>) -> Result<Vec<WaylandMonitor>, De
             )));
         }
         // Ceil placement so rounded-down xdg-output logical sizes cannot make
-        // a native-width monitor intrude into its neighbour.
-        let x = ((i64::from(fact.logical.x) - i64::from(left)) as f64 * peak_x).ceil();
-        let y = ((i64::from(fact.logical.y) - i64::from(top)) as f64 * peak_y).ceil();
+        // a native-width monitor intrude into its neighbour. Snap exact
+        // integer products first so floating-point noise cannot add a pixel.
+        let x = snap_ceil((i64::from(fact.logical.x) - i64::from(left)) as f64 * peak_x);
+        let y = snap_ceil((i64::from(fact.logical.y) - i64::from(top)) as f64 * peak_y);
         if !x.is_finite()
             || !y.is_finite()
             || x < f64::from(i32::MIN)
@@ -975,11 +991,22 @@ fn init_kwin_monitors(outputs: &[LogicalOutput]) -> Result<Vec<WaylandMonitor>, 
                 output.name
             ))
         })?;
+        let native = captured.image.dimensions();
+        let scale =
+            kwin::nominal_scale(output.logical, native, Some(captured.scale)).map_err(|error| {
+                match error {
+                    DesktopError::Backend(message) => DesktopError::Backend(format!(
+                        "KWin ScreenShot2 screen {}: {message}",
+                        output.name
+                    )),
+                    other => other,
+                }
+            })?;
         facts.push(MonitorFact {
             name: output.name.clone(),
             logical: output.logical,
-            native: captured.image.dimensions(),
-            scale: captured.scale,
+            native,
+            scale,
         });
     }
     let monitors = place_monitors(facts)?;
@@ -1088,10 +1115,22 @@ fn capture_kwin_region(
                 monitor.info.bounds.height
             )));
         }
-        if (captured.scale - monitor.info.scale_factor).abs() > 0.02 {
+        let captured_scale = kwin::nominal_scale(
+            monitor.logical,
+            captured.image.dimensions(),
+            Some(captured.scale),
+        )
+        .map_err(|error| match error {
+            DesktopError::Backend(message) => DesktopError::Backend(format!(
+                "KWin ScreenShot2 screen {}: {message}",
+                monitor.info.id
+            )),
+            other => other,
+        })?;
+        if (captured_scale - monitor.info.scale_factor).abs() > 0.02 {
             return Err(DesktopError::Backend(format!(
                 "KWin ScreenShot2 screen {} changed scale from {} to {}",
-                monitor.info.id, monitor.info.scale_factor, captured.scale
+                monitor.info.id, monitor.info.scale_factor, captured_scale
             )));
         }
         copy_monitor(&mut canvas, bounds, &captured.image, monitor.info.bounds);
@@ -2169,7 +2208,7 @@ mod tests {
         let bottom = find("bottom");
         assert_eq!(left.info.bounds, logical(0, 0, 3840, 1600));
         assert_eq!(right.info.bounds, logical(4608, 0, 1440, 2560));
-        assert_eq!(bottom.info.bounds, logical(1721, 1921, 1600, 900));
+        assert_eq!(bottom.info.bounds, logical(1721, 1920, 1600, 900));
         assert_eq!(right.info.scale_factor, 1.2);
         assert!(left.info.primary && !right.info.primary);
         for (i, a) in monitors.iter().enumerate() {
@@ -2182,8 +2221,56 @@ mod tests {
                 );
             }
         }
-        assert_eq!(monitor_union(&monitors).unwrap(), logical(0, 0, 6048, 2821));
+        assert_eq!(monitor_union(&monitors).unwrap(), logical(0, 0, 6048, 2820));
         assert_eq!(logical_union(&monitors).unwrap(), logical(0, 0, 5040, 2500));
+    }
+
+    #[test]
+    fn live_mixed_dpi_geometry_ignores_the_averaged_inflated_scale() {
+        let logical = |x, y, width, height| Rect {
+            x,
+            y,
+            width,
+            height,
+        };
+        let monitors = place_monitors(vec![
+            MonitorFact {
+                name: "DP-2".into(),
+                logical: logical(0, 0, 3840, 1600),
+                native: (3840, 1600),
+                scale: 1.0,
+            },
+            MonitorFact {
+                name: "DP-3".into(),
+                logical: logical(3840, 0, 1200, 2133),
+                native: (1440, 2560),
+                scale: 1.2000937646507266,
+            },
+            MonitorFact {
+                name: "HDMI-A-1".into(),
+                logical: logical(1434, 1600, 1600, 900),
+                native: (1600, 900),
+                scale: 1.0,
+            },
+        ])
+        .unwrap();
+        let find = |id: &str| monitors.iter().find(|m| m.info.id == id).unwrap();
+        let right = find("DP-3");
+        let bottom = find("HDMI-A-1");
+        assert_eq!(right.info.bounds, logical(4608, 0, 1440, 2560));
+        assert!((right.info.scale_factor - 1.2).abs() < 1e-12);
+        assert_eq!(bottom.info.bounds, logical(1721, 1920, 1600, 900));
+        assert_eq!(monitor_union(&monitors).unwrap(), logical(0, 0, 6048, 2820));
+        for (i, a) in monitors.iter().enumerate() {
+            for b in &monitors[i + 1..] {
+                assert!(
+                    !overlaps(a.info.bounds, b.info.bounds),
+                    "{} overlaps {}",
+                    a.info.id,
+                    b.info.id
+                );
+            }
+        }
     }
 
     #[test]

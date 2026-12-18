@@ -322,6 +322,11 @@ async fn invalid_capture_constraints_never_default_to_an_unscoped_screenshot() {
             call(1, "desktop_observe", json!({"monitor":"secondary"})),
             call(2, "desktop_observe", json!({"max_size":[0,100]})),
             call(3, "desktop_observe", json!({"monitor_id":""})),
+            call(
+                4,
+                "desktop_observe",
+                json!({"region":{"x":0.9,"y":0,"width":0.2,"height":0.1}}),
+            ),
         ],
     )
     .await;
@@ -357,4 +362,62 @@ async fn desktop_act_save_screenshot_writes_to_configured_directory() {
     );
     let saved = image::open(dir.path().join("guide.png")).unwrap();
     assert_eq!((saved.width(), saved.height()), (32, 24));
+}
+
+#[tokio::test]
+async fn desktop_act_rejects_an_invalid_inspect_region_before_capturing() {
+    let io = Arc::new(Harness::default());
+    let control = io.start().await;
+    let replies = exchange(
+        &control,
+        &[call(
+            1,
+            "desktop_act",
+            json!({"action":{"inspect":{"region":{"x":0.9,"y":0,"width":0.2,"height":0.1}}}}),
+        )],
+    )
+    .await;
+    assert_eq!(replies[0]["error"]["code"], -32602);
+    {
+        let trace = io.trace.lock().unwrap();
+        assert!(
+            !trace.contains(&"hide") && !trace.contains(&"observe"),
+            "{trace:?}"
+        );
+    }
+    assert_eq!(control.status().await.unwrap().state, SessionState::Ready);
+}
+
+#[tokio::test]
+async fn desktop_observe_region_is_forwarded_to_the_desktop_backend() {
+    let io = Arc::new(Harness::default());
+    let control = io.start().await;
+    let replies = exchange(
+        &control,
+        &[call(
+            1,
+            "desktop_observe",
+            json!({"monitor_id":"right","region":{"x":0.25,"y":0.5,"width":0.5,"height":0.25}}),
+        )],
+    )
+    .await;
+    let meta: Value =
+        serde_json::from_str(replies[0]["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(meta["envelope"]["observation_id"], 1);
+    assert_eq!(meta["bounds"]["x"], 140);
+    assert_eq!(meta["bounds"]["y"], 250);
+    assert_eq!(meta["bounds"]["width"], 320);
+    assert_eq!(meta["bounds"]["height"], 120);
+    let requests = io.requests.lock().unwrap();
+    let request = requests.last().unwrap();
+    assert_eq!(request.monitor_id.as_deref(), Some("right"));
+    assert_eq!(
+        request.region,
+        Some(deskdive::desktop::NormRect {
+            x: 0.25,
+            y: 0.5,
+            width: 0.5,
+            height: 0.25,
+        })
+    );
 }

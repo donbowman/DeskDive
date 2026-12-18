@@ -67,7 +67,7 @@ pub(super) fn declarations(motor: super::MotorMode) -> Vec<Value> {
     };
     let norm_rect = json!({
         "type":"object",
-        "description":"Optional screen rectangle as fractions of the captured screen from top left (0,0) to bottom right (1,1), never pixels.",
+        "description":"Optional screen rectangle as fractions of the full selected monitor or virtual desktop from top left (0,0) to bottom right (1,1), never pixels. Always measured against the full desktop, not nested inside a previous crop.",
         "properties":{"x":coordinate,"y":coordinate,"width":coordinate,"height":coordinate},
         "required":["x","y","width","height"]
     });
@@ -125,8 +125,8 @@ pub(super) fn declarations(motor: super::MotorMode) -> Vec<Value> {
         function("text", "Type text", json!({"text":string}), &["text"]),
         function(
             "inspect",
-            "Inspect the screen or target",
-            json!({"target":target}),
+            "Inspect the screen or target. Provide region as fractions of the full selected monitor or virtual desktop [0,1] to capture a full-resolution crop, for example to read small text or isolate one monitor; the crop is returned as the next image. Subsequent point actions use coordinates within that crop until inspect with no region resets to the full view. Provide target only to locate a target with a grounding model. Omit both to refresh the full view.",
+            json!({"target":target,"region":norm_rect}),
             &[],
         ),
         function(
@@ -314,6 +314,31 @@ fn point(value: &Value, field: &str) -> Result<NormPoint, ModelError> {
     })
 }
 
+fn norm_rect(value: &Value, field: &str) -> Result<NormRect, ModelError> {
+    if !value.is_object() {
+        return Err(invalid(format!(
+            "{field} must be an object with x, y, width and height in [0,1]"
+        )));
+    }
+    let axis = |key: &str| {
+        value[key]
+            .as_f64()
+            .ok_or_else(|| invalid(format!("{field}.{key} must be a number in [0,1]")))
+    };
+    let region = NormRect {
+        x: axis("x")?,
+        y: axis("y")?,
+        width: axis("width")?,
+        height: axis("height")?,
+    };
+    region.validate().map_err(|_| {
+        invalid(format!(
+            "{field} must have positive width/height inside [0,1] screen fractions"
+        ))
+    })?;
+    Ok(region)
+}
+
 fn rect(value: &Value, field: &str) -> Result<Rect, ModelError> {
     Ok(Rect {
         x: integer(
@@ -332,21 +357,6 @@ fn rect(value: &Value, field: &str) -> Result<Rect, ModelError> {
             &value["height"],
             &format!("{field}.height must be a positive 32-bit integer in pixels"),
         )?,
-    })
-}
-
-fn norm_rect(value: &Value, field: &str) -> Result<NormRect, ModelError> {
-    let number = |key: &str| {
-        value[key]
-            .as_f64()
-            .filter(|value| value.is_finite())
-            .ok_or_else(|| invalid(format!("{field}.{key} must be a finite number in [0,1]")))
-    };
-    Ok(NormRect {
-        x: number("x")?,
-        y: number("y")?,
-        width: number("width")?,
-        height: number("height")?,
     })
 }
 
@@ -509,13 +519,22 @@ fn parse(name: &str, args: &Value) -> Result<Update, ModelError> {
                 invalid(r#"chord must be an array of key names, e.g. ["Ctrl","L"]"#)
             })?,
         },
-        "inspect" => Action::Inspect {
-            target: args
+        "inspect" => {
+            let target = args
                 .get("target")
                 .filter(|v| !v.is_null())
                 .map(|v| target(v, "target"))
-                .transpose()?,
-        },
+                .transpose()?;
+            let region = args
+                .get("region")
+                .filter(|v| !v.is_null())
+                .map(|v| norm_rect(v, "region"))
+                .transpose()?;
+            if target.is_some() && region.is_some() {
+                return Err(invalid("inspect accepts target or region, not both"));
+            }
+            Action::Inspect { target, region }
+        }
         "circle" => Action::Circle {
             center: point(&args["center"], "center")?,
             radius_px: args["radius_px"]
@@ -632,11 +651,25 @@ pub fn validated(update: Update) -> Result<Update, ModelError> {
         Action::Click { count: 0, .. } => {
             return Err(invalid("count must be an integer in [1,255]"));
         }
-        Action::Click { target, .. }
-        | Action::Move { target }
-        | Action::Inspect {
+        Action::Click { target, .. } | Action::Move { target } => check_target("target", target)?,
+        Action::Inspect {
+            target: Some(_),
+            region: Some(_),
+        } => {
+            return Err(invalid("inspect accepts target or region, not both"));
+        }
+        Action::Inspect {
             target: Some(target),
+            region: None,
         } => check_target("target", target)?,
+        Action::Inspect {
+            target: None,
+            region: Some(region),
+        } => {
+            region.validate().map_err(|_| {
+                invalid("region must have positive width/height inside [0,1] screen fractions")
+            })?;
+        }
         Action::Scroll { target, delta } => {
             check_target("target", target)?;
             if *delta == 0 || !(-20..=20).contains(delta) {
@@ -686,7 +719,10 @@ pub fn validated(update: Update) -> Result<Update, ModelError> {
                 return Err(invalid(error));
             }
         }
-        Action::Inspect { target: None }
+        Action::Inspect {
+            target: None,
+            region: None,
+        }
         | Action::Text(_)
         | Action::Wait(_)
         | Action::Stop
@@ -771,6 +807,47 @@ mod tests {
             json!({"region": {"x": 0.0, "y": 0.0, "width": 0.5, "height": 0.5}, "filename": 3}),
         ] {
             assert!(update("save_screenshot", bad.clone()).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn inspect_accepts_a_normalized_region_crop_without_a_target() {
+        let region = NormRect {
+            x: 0.75,
+            y: 0.0,
+            width: 0.25,
+            height: 0.1,
+        };
+        assert_eq!(
+            update("inspect", json!({"region": region})).unwrap(),
+            Update::Ready(Action::Inspect {
+                target: None,
+                region: Some(region),
+            })
+        );
+        assert_eq!(
+            update("inspect", json!({})).unwrap(),
+            Update::Ready(Action::Inspect {
+                target: None,
+                region: None,
+            })
+        );
+        let target = json!({"point":{"x":0.5,"y":0.5}});
+        assert_eq!(
+            update("inspect", json!({"target": target})).unwrap(),
+            Update::Ready(Action::Inspect {
+                target: Some(Target::Point(NormPoint { x: 0.5, y: 0.5 })),
+                region: None,
+            })
+        );
+        assert!(update("inspect", json!({"target": target, "region": region})).is_err());
+        for bad in [
+            json!({"region":{"x":0.9,"y":0.0,"width":0.2,"height":0.1}}),
+            json!({"region":{"x":0.0,"y":0.0,"width":0.0,"height":0.1}}),
+            json!({"region":{"x":0.0,"y":0.0,"width":0.5}}),
+            json!({"region":"right"}),
+        ] {
+            assert!(update("inspect", bad.clone()).is_err(), "{bad}");
         }
     }
 

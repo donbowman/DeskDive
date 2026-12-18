@@ -139,12 +139,15 @@ pub trait DesktopBackend: Send + Sync {
     }
 }
 
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct CaptureRequest {
     /// None selects the virtual desktop.
     pub monitor_id: Option<String>,
     /// Maximum output (width, height) in pixels, preserving aspect ratio.
     pub max_size: Option<(u32, u32)>,
+    /// Normalized crop within the selected monitor or virtual desktop.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub region: Option<NormRect>,
 }
 
 #[derive(Clone, Debug)]
@@ -194,6 +197,7 @@ pub struct NormPoint {
 
 /// Normalized rectangle in fractional screen coordinates [0, 1].
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct NormRect {
     pub x: f64,
     pub y: f64,

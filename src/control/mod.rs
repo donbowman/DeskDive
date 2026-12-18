@@ -91,6 +91,8 @@ pub enum Action {
     Text(String),
     Inspect {
         target: Option<Target>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        region: Option<NormRect>,
     },
     Wait(Duration),
     Stop,

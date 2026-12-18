@@ -225,7 +225,10 @@ async fn live_accepts_exact_integral_numbers_and_unambiguous_queries() {
     );
     assert_eq!(
         live.accepted("inspect", json!({"target":null}), 5).await,
-        Update::Ready(Action::Inspect { target: None })
+        Update::Ready(Action::Inspect {
+            target: None,
+            region: None
+        })
     );
 }
 
@@ -327,7 +330,10 @@ async fn live_rejects_the_whole_malformed_batch_and_reserves_no_ids() {
     .await;
     assert_eq!(
         live.accepted("inspect", json!({}), 1).await,
-        Update::Ready(Action::Inspect { target: None })
+        Update::Ready(Action::Inspect {
+            target: None,
+            region: None
+        })
     );
 }
 
@@ -796,6 +802,27 @@ async fn aggregate_cancellation_is_not_a_live_interruption_even_with_the_same_re
             .unwrap(),
         SessionEvent::State(SessionState::Paused)
     ));
+}
+
+#[tokio::test]
+async fn live_declarations_omit_additional_properties_unsupported_by_gemini() {
+    fn contains_key(value: &Value, key: &str) -> bool {
+        match value {
+            Value::Object(map) => {
+                map.contains_key(key) || map.values().any(|entry| contains_key(entry, key))
+            }
+            Value::Array(items) => items.iter().any(|entry| contains_key(entry, key)),
+            _ => false,
+        }
+    }
+    let live = Live::open().await;
+    assert!(!contains_key(&live.declarations, "additionalProperties"));
+    let tools = live.declarations.as_array().unwrap();
+    let inspect = tools.iter().find(|tool| tool["name"] == "inspect").unwrap();
+    assert_eq!(
+        inspect["parameters"]["properties"]["region"]["type"],
+        "object"
+    );
 }
 
 #[tokio::test]

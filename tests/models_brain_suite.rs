@@ -321,7 +321,15 @@ async fn thinking_replays_every_assistant_and_serializes_batched_tools_across_st
         vec![tool_result("a"), tool_result("b"), tool_result("c")],
     )
     .await;
-    action(&next[0], "c", 3, Action::Inspect { target: None });
+    action(
+        &next[0],
+        "c",
+        3,
+        Action::Inspect {
+            target: None,
+            region: None,
+        },
+    );
     assert_eq!(
         &next[1..],
         &[BrainEvent::TextDelta("done".into()), BrainEvent::Finished]

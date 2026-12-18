@@ -384,6 +384,7 @@ async fn forbidden_rows_reject_the_entire_batch_before_input() {
         (
             Action::Inspect {
                 target: Some(query()),
+                region: None,
             },
             wheel,
         ),

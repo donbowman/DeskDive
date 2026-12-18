@@ -648,6 +648,57 @@ pub fn inspect_current() -> RegistrationCheck {
     inspect_paths(&paths, &exe, &requirements())
 }
 
+/// Recover the nominal output scale from native and logical geometry.
+///
+/// xdg-output reports integer logical sizes, so a ratio such as
+/// 2560 / 2133 can be slightly inflated when the compositor rounds a
+/// fractional logical dimension down. The smaller axis ratio is the closest
+/// lower bound for the true scale; a reported scale that lies between the two
+/// ratios is usually their average and is replaced by that bound. A reported
+/// scale below the geometry ratios (for example an explicitly configured 1.4
+/// beside rounded-down logical sizes) is kept when it is consistent.
+pub(super) fn nominal_scale(
+    logical: Rect,
+    native: (u32, u32),
+    reported: Option<f64>,
+) -> Result<f64, DesktopError> {
+    if logical.width == 0 || logical.height == 0 || native.0 == 0 || native.1 == 0 {
+        return Err(DesktopError::Backend(
+            "invalid logical or native monitor size".into(),
+        ));
+    }
+    let sx = f64::from(native.0) / f64::from(logical.width);
+    let sy = f64::from(native.1) / f64::from(logical.height);
+    if !sx.is_finite() || !sy.is_finite() || sx <= 0.0 || sy <= 0.0 || (sx - sy).abs() > 0.1 {
+        return Err(DesktopError::Backend(format!(
+            "inconsistent logical and native geometry (scale {sx:.4} vs {sy:.4})"
+        )));
+    }
+    let geometry = sx.min(sy);
+    let scale = match reported {
+        Some(value) if value.is_finite() && value > 0.0 => {
+            let upper = sx.max(sy);
+            if value > geometry + 1e-12 && value < upper - 1e-12 {
+                geometry
+            } else {
+                value
+            }
+        }
+        Some(value) => {
+            return Err(DesktopError::Backend(format!(
+                "invalid monitor scale {value}"
+            )));
+        }
+        None => geometry,
+    };
+    if (scale - sx).abs() > 0.1 || (scale - sy).abs() > 0.1 {
+        return Err(DesktopError::Backend(format!(
+            "inconsistent logical and native geometry for scale {scale}"
+        )));
+    }
+    Ok(scale)
+}
+
 /// One enabled Wayland output with its logical layout rectangle and native
 /// pixel size. KWin ScreenShot2 captures each output natively; the driver
 /// places those captures in a common pixel grid using these facts.
@@ -954,22 +1005,17 @@ fn logical_outputs_from_connection(
                 "KWin output {name} reports an invalid native size {native_width}x{native_height}"
             )));
         }
-        let sx = f64::from(native_width) / f64::from(width);
-        let sy = f64::from(native_height) / f64::from(height);
-        let scale = (sx + sy) / 2.0;
-        if !scale.is_finite() || scale <= 0.0 || (sx - sy).abs() > 0.1 {
-            return Err(unavailable(format!(
-                "KWin output {name} has inconsistent logical and native geometry"
-            )));
-        }
+        let logical = Rect {
+            x,
+            y,
+            width: width as u32,
+            height: height as u32,
+        };
+        let scale = nominal_scale(logical, (native_width, native_height), None)
+            .map_err(|error| unavailable(format!("KWin output {name}: {error}")))?;
         live.push(LogicalOutput {
             name,
-            logical: Rect {
-                x,
-                y,
-                width: width as u32,
-                height: height as u32,
-            },
+            logical,
             native: (native_width, native_height),
             scale,
         });
@@ -1011,6 +1057,34 @@ pub(super) fn logical_outputs() -> Result<Vec<LogicalOutput>, DesktopError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn nominal_scale_recovers_true_scale_for_rotated_and_unrotated_outputs() {
+        let logical = |width, height| Rect {
+            x: 0,
+            y: 0,
+            width,
+            height,
+        };
+        // Rotated 2560x1440 at 1.2: logical height rounds 2133.33 down.
+        let rotated = nominal_scale(logical(1200, 2133), (1440, 2560), None).unwrap();
+        assert!((rotated - 1.2).abs() < 1e-12, "{rotated}");
+        let average =
+            nominal_scale(logical(1200, 2133), (1440, 2560), Some(1.2000937646507266)).unwrap();
+        assert!((average - 1.2).abs() < 1e-12, "{average}");
+        // The same output unrotated: logical width rounds 2133.33 down.
+        let unrotated = nominal_scale(logical(2133, 1200), (2560, 1440), None).unwrap();
+        assert!((unrotated - 1.2).abs() < 1e-12, "{unrotated}");
+        let average =
+            nominal_scale(logical(2133, 1200), (2560, 1440), Some(1.2000937646507266)).unwrap();
+        assert!((average - 1.2).abs() < 1e-12, "{average}");
+        // A configured fractional scale below its rounded-down geometry ratios
+        // is preserved.
+        let configured = nominal_scale(logical(1371, 771), (1920, 1080), Some(1.4)).unwrap();
+        assert!((configured - 1.4).abs() < 1e-12, "{configured}");
+        assert!(nominal_scale(logical(1200, 0), (1440, 0), None).is_err());
+        assert!(nominal_scale(logical(1200, 2133), (1440, 2560), Some(f64::NAN)).is_err());
+    }
 
     #[test]
     fn desktop_exec_quote_matches_desktop_file_layers() {

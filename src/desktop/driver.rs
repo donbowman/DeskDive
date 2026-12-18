@@ -132,16 +132,37 @@ impl DesktopCore {
 
 fn observe(driver: &impl Driver, request: CaptureRequest) -> Result<Observation, DesktopError> {
     let monitors = driver.monitors()?;
-    let bounds = CoordinateMapper::new(monitors.clone())?.bounds(request.monitor_id.as_deref())?;
+    let base = CoordinateMapper::new(monitors.clone())?.bounds(request.monitor_id.as_deref())?;
+    let bounds = match request.region {
+        Some(region) => region.to_rect(base)?,
+        None => base,
+    };
     let (w, h) = request.max_size.unwrap_or((bounds.width, bounds.height));
     if w == 0 || h == 0 {
         return Err(DesktopError::InvalidInput(format!("max_size {w}x{h}")));
     }
 
-    let frame = driver.capture(bounds)?;
+    // Capture the selected monitor/desktop at its native resolution, then
+    // crop in software so every backend supports the same region contract.
+    let frame = driver.capture(base)?;
     let captured_at = Instant::now();
     let active_window = driver.active_window()?;
-    if frame.dimensions() != (bounds.width, bounds.height) || monitors != driver.monitors()? {
+    if frame.dimensions() != (base.width, base.height) || monitors != driver.monitors()? {
+        return Err(DesktopError::Backend("capture geometry".into()));
+    }
+    let frame = if bounds == base {
+        frame
+    } else {
+        image::imageops::crop_imm(
+            &frame,
+            bounds.x.abs_diff(base.x),
+            bounds.y.abs_diff(base.y),
+            bounds.width,
+            bounds.height,
+        )
+        .to_image()
+    };
+    if frame.dimensions() != (bounds.width, bounds.height) {
         return Err(DesktopError::Backend("capture geometry".into()));
     }
     let pointer = driver.pointer()?.and_then(|(x, y, left, right)| {

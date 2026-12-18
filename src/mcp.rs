@@ -170,6 +170,12 @@ fn tools() -> Value {
         "properties":{"point":point,"query":text}});
     let rect = json!({"type":"object","required":["x","y","width","height"],
         "properties":{"x":{"type":"integer"},"y":{"type":"integer"},"width":number,"height":number}});
+    let region = json!({
+        "type":"object","additionalProperties":false,
+        "description":"Crop as fractions [0,1] from top left (0,0) to bottom right (1,1) of the selected monitor or virtual desktop.",
+        "required":["x","y","width","height"],
+        "properties":{"x":{"type":"number","minimum":0,"maximum":1},"y":{"type":"number","minimum":0,"maximum":1},"width":{"type":"number","exclusiveMinimum":0,"maximum":1},"height":{"type":"number","exclusiveMinimum":0,"maximum":1}}
+    });
     let envelope = json!({
         "type":"object","required":["session_id","generation_id","seq","command_id","scene_revision"],
         "properties":{"session_id":text,"generation_id":number,"seq":number,"command_id":text,
@@ -207,7 +213,7 @@ fn tools() -> Value {
             "move":{"type":"object","required":["target"],"properties":{"target":target}},
             "drag":{"type":"object","required":["from","to"],"properties":{"from":target,"to":target}},
             "scroll":{"type":"object","required":["target","delta"],"properties":{"target":target,"delta":{"type":"integer"}}},
-            "inspect":{"type":"object","properties":{"target":target}},
+            "inspect":{"type":"object","properties":{"target":target,"region":region}},
             "wait":{"type":"object","required":["secs","nanos"],"properties":{"secs":number,"nanos":number}},
             "circle":circle,
             "box":box_shape,
@@ -222,7 +228,7 @@ fn tools() -> Value {
     let empty = json!({"type":"object","properties":{},"additionalProperties":false});
     json!([
         {"name":"desktop_observe","description":"Capture a PNG and source display geometry without the HUD.","inputSchema":{
-            "type":"object","additionalProperties":false,"properties":{"monitor_id":{"type":"string","minLength":1},"max_size":{"type":"array","items":{"type":"integer","minimum":1},"minItems":2,"maxItems":2}}}},
+            "type":"object","additionalProperties":false,"properties":{"monitor_id":{"type":"string","minLength":1},"max_size":{"type":"array","items":{"type":"integer","minimum":1},"minItems":2,"maxItems":2},"region":region}}},
         {"name":"desktop_act","description":"Submit one action or semantic update (provide either action or update, not both). Pass the observed envelope to fence stale actions. Destructive actions require local confirmation.","inputSchema":{
             "type":"object","properties":{"envelope":envelope,"action":action,"update":update},"additionalProperties":false}},
         {"name":"overlay_annotate","description":"Append shapes on the captured desktop. An empty list clears the canvas.","inputSchema":{
@@ -259,9 +265,9 @@ fn capture_params(args: Value) -> Result<CaptureRequest, Value> {
     if args.as_object().is_none_or(|fields| {
         fields
             .keys()
-            .any(|key| !matches!(key.as_str(), "monitor_id" | "max_size"))
+            .any(|key| !matches!(key.as_str(), "monitor_id" | "max_size" | "region"))
     }) {
-        return Err(error(-32602, "Expected monitor_id or max_size"));
+        return Err(error(-32602, "Expected monitor_id, max_size or region"));
     }
     let request: CaptureRequest = params(args)?;
     if request
@@ -269,6 +275,11 @@ fn capture_params(args: Value) -> Result<CaptureRequest, Value> {
         .as_ref()
         .is_some_and(|id| id.trim().is_empty())
         || matches!(request.max_size, Some((0, _) | (_, 0)))
+    {
+        return Err(error(-32602, "Invalid capture region or size"));
+    }
+    if let Some(region) = request.region
+        && region.validate().is_err()
     {
         return Err(error(-32602, "Invalid capture region or size"));
     }
@@ -497,6 +508,7 @@ mod tests {
             assert!(props.contains_key(key), "missing action schema key {key}");
         }
         assert_eq!(props["click"]["properties"]["button"]["type"], "string");
+        assert!(props["inspect"]["properties"]["region"].is_object());
         assert!(
             params::<Act>(json!({
                 "action": {
@@ -533,10 +545,28 @@ mod tests {
     }
 
     #[test]
-    fn capture_arguments_preserve_monitor_and_resolution() {
+    fn capture_arguments_preserve_monitor_resolution_and_region() {
         let capture = capture_params(json!({"monitor_id":"right", "max_size":[640, 360]})).unwrap();
         assert_eq!(capture.monitor_id.as_deref(), Some("right"));
         assert_eq!(capture.max_size, Some((640, 360)));
+        let region = json!({"x":0.75,"y":0.0,"width":0.25,"height":0.1});
+        let capture = capture_params(json!({"region":region})).unwrap();
+        assert_eq!(
+            capture.region,
+            Some(crate::desktop::NormRect {
+                x: 0.75,
+                y: 0.0,
+                width: 0.25,
+                height: 0.1,
+            })
+        );
+        assert!(
+            capture_params(json!({"region":{"x":0.9,"y":0.0,"width":0.2,"height":0.1}})).is_err()
+        );
+        assert!(
+            capture_params(json!({"region":{"x":0.0,"y":0.0,"width":0.0,"height":0.1}})).is_err()
+        );
+        assert!(capture_params(json!({"unexpected":true})).is_err());
     }
 
     #[test]
