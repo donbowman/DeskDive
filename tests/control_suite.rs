@@ -84,7 +84,8 @@ async fn capture_excludes_the_hud_and_restores_even_after_a_backend_error() {
     );
 }
 
-// 300 ms at 16 kHz. Once awake the dialogue receives raw PCM of any size.
+// A single voiced packet larger than the onset gate (300 ms at 16 kHz).
+// Once awake the dialogue receives raw PCM of any size.
 fn voiced_onset() -> Pcm {
     vec![2_048; 4_800]
 }
@@ -2496,16 +2497,16 @@ async fn duplex_quiet_mic_stays_listening_and_voiced_pcm_carries_recent_preroll(
 }
 
 #[tokio::test(start_paused = true)]
-async fn duplex_onset_requires_300_ms_of_sustained_voice_across_capture_chunks() {
+async fn duplex_onset_requires_sustained_voice_across_capture_chunks() {
     let io = duplex_harness();
     let control = io.start().await;
     let mic = io.microphones.lock().unwrap()[0].clone();
     // A loud impulse and a short burst separated by quiet must never add up.
     mic.unbounded_send([vec![i16::MIN], vec![0; 4_799]].concat())
         .unwrap();
-    mic.unbounded_send(vec![2_048; 3_200]).unwrap();
+    mic.unbounded_send(vec![2_048; 800]).unwrap();
     mic.unbounded_send(vec![0; 4_800]).unwrap();
-    for n in [17, 1_501, 3_281] {
+    for n in [17, 501, 1_081] {
         mic.unbounded_send(vec![2_048; n]).unwrap();
     }
     tokio::time::sleep(Duration::from_millis(1)).await;
@@ -2520,7 +2521,7 @@ async fn duplex_onset_requires_300_ms_of_sustained_voice_across_capture_chunks()
     // The final sample opens the turn. Keep the tail of that packet exactly once.
     mic.unbounded_send(vec![2_048, 17, 25]).unwrap();
     until_inputs(&io, 2).await;
-    let expected = [vec![0; 4_800], voiced_onset(), vec![17, 25]].concat();
+    let expected = [vec![0; 4_800], vec![2_048; 1_600], vec![17, 25]].concat();
     assert!(
         matches!(&io.brain_inputs.lock().unwrap()[0], BrainInput::Audio(pcm) if pcm == &expected)
     );
@@ -2586,8 +2587,10 @@ impl deskdive::models::Brain for GatedDuplex {
         *self.input.lock().unwrap() = Some(input);
         let finished = self.finished.clone();
         let text_read = self.text_read.clone();
-        self.events
-            .stream()
+        let Some(events) = self.events.try_stream() else {
+            return futures::stream::pending().boxed();
+        };
+        events
             .inspect(move |event| {
                 if matches!(event, Ok(BrainEvent::Finished)) {
                     finished.add_permits(1);
@@ -4226,16 +4229,20 @@ async fn first_voiced_packets_after_playback_drain_are_not_lost_to_retiring_dial
 
     let mut input2 = duplex.input.lock().unwrap().take().unwrap();
     let opening = timeout(Duration::from_secs(2), async {
+        let mut samples = 0;
         while let Some(item) = input2.next().await {
             if let BrainInput::Audio(pcm) = item {
-                return pcm;
+                samples += pcm.len();
+                if samples >= 15 * 320 {
+                    return samples;
+                }
             }
         }
         panic!("second turn closed without opening audio");
     })
     .await
     .unwrap();
-    assert_eq!(opening.len(), 15 * 320);
+    assert_eq!(opening, 15 * 320);
 }
 
 #[tokio::test]

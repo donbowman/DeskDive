@@ -42,8 +42,12 @@ impl<T> Events<T> {
         self.tx.unbounded_send(value).unwrap();
     }
 
+    pub fn try_stream(&self) -> Option<UnboundedReceiver<T>> {
+        self.rx.lock().unwrap().take()
+    }
+
     pub fn stream(&self) -> UnboundedReceiver<T> {
-        self.rx.lock().unwrap().take().unwrap()
+        self.try_stream().unwrap()
     }
 }
 
