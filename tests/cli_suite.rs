@@ -97,6 +97,29 @@ fn mcp_config_preserves_arguments_and_never_opens_the_host() {
 }
 
 #[test]
+fn printed_mcp_config_keeps_the_screenshot_directory() {
+    let dir = tempfile::tempdir().unwrap();
+    let shots = dir.path().join("shots");
+    let output = Command::new(BIN)
+        .args(["--screenshot-dir"])
+        .arg(&shots)
+        .args(["mcp", "--print-config"])
+        .env("HOME", dir.path())
+        .env_remove("DISPLAY")
+        .env_remove("WAYLAND_DISPLAY")
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(0));
+    let config: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    let command: Vec<String> =
+        serde_json::from_value(config["mcp"]["servers"]["deskdive"]["command"].clone()).unwrap();
+    assert_eq!(
+        command[1..],
+        ["mcp", "--screenshot-dir", shots.to_str().unwrap()]
+    );
+}
+
+#[test]
 fn printed_mcp_config_keeps_the_hud_top_offset() {
     let dir = tempfile::tempdir().unwrap();
     let output = Command::new(BIN)

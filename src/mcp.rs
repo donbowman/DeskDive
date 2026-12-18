@@ -257,6 +257,13 @@ fn tools() -> Value {
         json!({"type":"object","required":["from","to"],"properties":{"from":point,"to":point}});
     let label =
         json!({"type":"object","required":["at","text"],"properties":{"at":point,"text":text}});
+    let norm_rect = json!({
+        "type":"object",
+        "description":"Optional screen rectangle as fractions of the captured screen from top left (0,0) to bottom right (1,1), never pixels.",
+        "required":["x","y","width","height"],
+        "properties":{"x":{"type":"number","minimum":0,"maximum":1},"y":{"type":"number","minimum":0,"maximum":1},"width":{"type":"number","minimum":0,"maximum":1},"height":{"type":"number","minimum":0,"maximum":1}},
+        "additionalProperties":false
+    });
     let shape = json!({"type":"object","minProperties":1,"maxProperties":1,"additionalProperties":false,"properties":{
         "circle":circle,
         "box":box_shape,
@@ -281,7 +288,8 @@ fn tools() -> Value {
             "circle":circle,
             "box":box_shape,
             "arrow":arrow,
-            "label":label
+            "label":label,
+            "save_screenshot":{"type":"object","description":"Save a PNG screenshot into the configured screenshots directory. Optional filename and normalized region crop.","additionalProperties":false,"properties":{"filename":text,"region":norm_rect}}
         }
     });
     let update = json!({"type":"object","minProperties":1,"maxProperties":1,"additionalProperties":false,
@@ -551,6 +559,9 @@ fn submission_result(outcome: SubmissionOutcome) -> Result<Value, Value> {
                 "grounding_ms":receipt.grounding_ms,
                 "execution_ms":receipt.execution_ms
             });
+            if let Some(message) = receipt.message {
+                data["message"] = json!(message);
+            }
             data
         }
         SubmissionOutcome::Planned(plan) => {
@@ -827,8 +838,19 @@ mod tests {
         assert_eq!(action["type"], "object");
         let props = action["properties"].as_object().unwrap();
         for key in [
-            "text", "key", "click", "move", "drag", "scroll", "inspect", "wait", "circle", "box",
-            "arrow", "label",
+            "text",
+            "key",
+            "click",
+            "move",
+            "drag",
+            "scroll",
+            "inspect",
+            "wait",
+            "circle",
+            "box",
+            "arrow",
+            "label",
+            "save_screenshot",
         ] {
             assert!(props.contains_key(key), "missing action schema key {key}");
         }
@@ -849,6 +871,17 @@ mod tests {
             params::<Act>(json!({
                 "action": {
                     "circle": {"center": {"x": 0.25, "y": 0.25}, "radius_px": 10.0}
+                }
+            }))
+            .is_ok()
+        );
+        assert!(
+            params::<Act>(json!({
+                "action": {
+                    "save_screenshot": {
+                        "filename": "guide.png",
+                        "region": {"x": 0.1, "y": 0.2, "width": 0.5, "height": 0.6}
+                    }
                 }
             }))
             .is_ok()

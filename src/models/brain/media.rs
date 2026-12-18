@@ -111,3 +111,31 @@ pub(in crate::models) fn pcm(encoded: &str) -> Result<crate::models::Pcm, ModelE
         .map(|s| i16::from_le_bytes(*s))
         .collect())
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::control::{ResultMsg, Timings};
+    use crate::desktop::Receipt;
+    use tokio::time::Instant;
+
+    #[test]
+    fn executed_message_is_serialized_in_tool_results() {
+        let now = Instant::now();
+        let result = ResultMsg::Executed {
+            receipt: Receipt {
+                observation_id: 7,
+                started_at: now,
+                completed_at: now,
+            },
+            timings: Timings {
+                queued: std::time::Duration::ZERO,
+                grounding: None,
+                execution: std::time::Duration::ZERO,
+            },
+            message: Some("Saved screenshot to /tmp/guide.png".into()),
+        };
+        let value = tool_result(result);
+        assert_eq!(value["message"], "Saved screenshot to /tmp/guide.png");
+    }
+}

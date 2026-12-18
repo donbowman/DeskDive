@@ -2125,6 +2125,7 @@ fn submission_outcome_round_trips_over_json_and_msgpack() {
         queued_ms: 4,
         grounding_ms: Some(12),
         execution_ms: 30,
+        message: None,
     };
     for outcome in [
         SubmissionOutcome::Rejected(Rejection::Busy(GrantOwner::Cli)),

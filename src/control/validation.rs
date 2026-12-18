@@ -125,6 +125,17 @@ impl ControlValidation {
                 tokio::time::Instant::now().checked_add(*delay).is_some(),
                 "Invalid wait",
             ),
+            Action::SaveScreenshot { filename, region } => {
+                if let Some(filename) = filename {
+                    super::screenshot::validate_filename(filename)
+                        .map_err(ControlError::InvalidRequest)?;
+                }
+                if let Some(region) = region {
+                    super::screenshot::validate_region(*region)
+                        .map_err(ControlError::InvalidRequest)?;
+                }
+                Ok(())
+            }
             Action::Inspect { target: None } | Action::Stop | Action::Clear => Ok(()),
         }
     }

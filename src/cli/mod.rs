@@ -57,6 +57,10 @@ pub struct Cli {
     #[arg(long, global = true, value_name = "FACTOR", value_parser = hud_scale)]
     pub hud_scale: Option<f32>,
 
+    /// Directory where the model may save screenshots (default: XDG_DOWNLOAD_DIR).
+    #[arg(long, global = true, value_name = "DIR")]
+    pub screenshot_dir: Option<PathBuf>,
+
     /// Display server to use. Normally detected automatically.
     #[cfg(target_os = "linux")]
     #[arg(long, global = true, value_name = "wayland|x11")]

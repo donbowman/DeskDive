@@ -281,7 +281,8 @@ pub(super) fn acts_on_desktop(update: &Update) -> bool {
             | Action::Box { .. }
             | Action::Arrow { .. }
             | Action::Label { .. }
-            | Action::Clear => false,
+            | Action::Clear
+            | Action::SaveScreenshot { .. } => false,
         },
         Update::Begin(_) | Update::Delta(_) | Update::Cancelled(_) | Update::SceneDelta { .. } => {
             false

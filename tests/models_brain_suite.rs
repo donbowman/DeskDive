@@ -2116,6 +2116,7 @@ fn executed() -> ResultMsg {
             grounding: None,
             execution: Duration::ZERO,
         },
+        message: None,
     }
 }
 
@@ -2153,6 +2154,7 @@ async fn chat_finishes_one_executed_action_and_replays_the_real_result() {
                         | "key"
                         | "text"
                         | "move"
+                        | "save_screenshot"
                         | "click"
                         | "drag"
                         | "scroll"

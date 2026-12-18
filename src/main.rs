@@ -244,6 +244,7 @@ async fn launch(
     hud: overlay::HudOptions,
     config_path: PathBuf,
     attached: bool,
+    screenshot_dir: Option<PathBuf>,
 ) -> Result<DesktopRuntime, Error> {
     let resident = matches!(command, Command::Daemon(DaemonCommand::Run));
     let local = !attached && !matches!(command, Command::Bench { gui: false, .. });
@@ -307,8 +308,10 @@ async fn launch(
     } else {
         None
     };
+    let mut control_config = control::ControlConfig::from(&app);
+    control_config.screenshot_dir = screenshot_dir;
     let control = ControlHandle::start_with_runtime(
-        control::ControlConfig::from(&app),
+        control_config,
         desktop.clone(),
         overlay.clone(),
         audio,
@@ -365,6 +368,7 @@ struct LocalDaemonProcess {
     skin: Option<deskdive::config::SkinId>,
     hud_top_offset: u32,
     hud_scale: Option<f32>,
+    screenshot_dir: Option<PathBuf>,
     #[cfg(target_os = "linux")]
     session: Option<deskdive::session::Session>,
     hud: overlay::HudOptions,
@@ -382,6 +386,7 @@ impl LocalDaemonProcess {
             skin: cli.skin.clone(),
             hud_top_offset: cli.hud_top_offset,
             hud_scale: cli.hud_scale,
+            screenshot_dir: cli.screenshot_dir.clone(),
             #[cfg(target_os = "linux")]
             session: cli.session,
             hud: cli.hud_options(&app),
@@ -397,6 +402,7 @@ impl LocalDaemonProcess {
             self.hud.clone(),
             self.config_path.clone(),
             false,
+            self.screenshot_dir.clone(),
         )
         .await?;
         let server = session.server.expect("daemon owns its local session");
@@ -474,6 +480,14 @@ impl DaemonProcess for LocalDaemonProcess {
         }
         if let Some(scale) = self.hud_scale {
             cmd.args(["--hud-scale", &scale.to_string()]);
+        }
+        if let Some(dir) = &self.screenshot_dir {
+            cmd.args([
+                "--screenshot-dir",
+                &std::path::absolute(dir)
+                    .map_err(io::Error::other)?
+                    .to_string_lossy(),
+            ]);
         }
         #[cfg(target_os = "linux")]
         if let Some(session) = self.session {
@@ -941,6 +955,7 @@ async fn execute(mut cli: Cli) -> Result<(), Error> {
     }
     let app = cli_app_config(&cli)?;
     let command = cli.command.take().ok_or("Missing command")?;
+    let screenshot_dir = cli.screenshot_dir.clone();
     let observe_only = matches!(command, Command::Bench { gui: false, .. });
     let attached = if observe_only {
         None
@@ -983,7 +998,15 @@ async fn execute(mut cli: Cli) -> Result<(), Error> {
         server,
         models,
         desktop,
-    } = launch(&command, app, hud, config_path, attached.is_some()).await?;
+    } = launch(
+        &command,
+        app,
+        hud,
+        config_path,
+        attached.is_some(),
+        screenshot_dir,
+    )
+    .await?;
     let panel = server.as_ref().map(DaemonServer::run_background);
     let host = server.as_ref().map(DaemonServer::host);
     let work = async {
@@ -1118,6 +1141,9 @@ fn dispatch(mut cli: Cli) -> Result<(), Error> {
                 PathBuf::from("--hud-scale"),
                 PathBuf::from(scale.to_string()),
             ]);
+        }
+        if let Some(dir) = cli.screenshot_dir.clone() {
+            command.extend([PathBuf::from("--screenshot-dir"), std::path::absolute(dir)?]);
         }
         let config = serde_json::json!({"mcp":{"servers":{"deskdive":{
             "type":"local", "command":serde_json::to_value(command)?

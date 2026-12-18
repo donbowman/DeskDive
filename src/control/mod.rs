@@ -17,6 +17,7 @@ mod instant;
 mod motion;
 mod native;
 mod owner;
+pub(crate) mod screenshot;
 pub mod validation;
 mod work;
 
@@ -31,8 +32,8 @@ pub use validation::ControlValidation;
 
 use crate::audio::{AudioBackend, AudioError};
 use crate::desktop::{
-    CaptureRequest, DesktopBackend, DesktopError, MouseButton, NormPoint, Observation, Receipt,
-    Rect,
+    CaptureRequest, DesktopBackend, DesktopError, MouseButton, NormPoint, NormRect, Observation,
+    Receipt, Rect,
 };
 use crate::models::{ModelBundle, ModelError, Target, Verdict};
 use crate::overlay::{ConfirmPreview, HudTarget, Overlay, OverlayError, OverlayShape};
@@ -209,6 +210,10 @@ pub enum Action {
         text: String,
     },
     Clear,
+    SaveScreenshot {
+        filename: Option<String>,
+        region: Option<NormRect>,
+    },
 }
 
 /// A pinned pixel and its optional target box in virtual desktop coordinates.
@@ -294,6 +299,7 @@ pub enum ResultMsg {
     Executed {
         receipt: Receipt,
         timings: Timings,
+        message: Option<String>,
     },
     Verified(Evidence),
     Failed(Reason),
@@ -317,11 +323,21 @@ impl ResultMsg {
                 "status":"applied_unverified", "observation_id":receipt.observation_id,
                 "reason":reason, "retryable":false
             }),
-            Self::Executed { receipt, timings } => json!({
-                "status":"executed", "observation_id":receipt.observation_id,
-                "queued_ms":timings.queued.as_millis(), "grounding_ms":timings.grounding.map(|t| t.as_millis()),
-                "execution_ms":timings.execution.as_millis()
-            }),
+            Self::Executed {
+                receipt,
+                timings,
+                message,
+            } => {
+                let mut payload = json!({
+                    "status":"executed", "observation_id":receipt.observation_id,
+                    "queued_ms":timings.queued.as_millis(), "grounding_ms":timings.grounding.map(|t| t.as_millis()),
+                    "execution_ms":timings.execution.as_millis()
+                });
+                if let Some(message) = message {
+                    payload["message"] = json!(message);
+                }
+                payload
+            }
             Self::Verified(evidence) => json!({
                 "status":"verified", "observation_id":evidence.observation_id,
                 "verdict":evidence.verdict, "elapsed_ms":evidence.elapsed.as_millis()
@@ -407,6 +423,9 @@ pub struct ControlConfig {
     pub review_timeout: Duration,
     pub model_timeout: Duration,
     pub capture: CaptureRequest,
+    /// Directory the model may save screenshots into. None resolves the
+    /// user's XDG download directory at save time.
+    pub screenshot_dir: Option<std::path::PathBuf>,
 }
 
 const DOUBLE_ESCAPE_WINDOW: Duration = Duration::from_millis(350);
@@ -449,6 +468,7 @@ impl From<&crate::config::ControlSettings> for ControlConfig {
                 monitor_id: settings.monitor_id.clone(),
                 ..Default::default()
             },
+            screenshot_dir: None,
         }
     }
 }

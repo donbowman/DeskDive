@@ -1069,6 +1069,7 @@ impl Owner {
             overlay: self.overlay.clone(),
             capture_request: self.capture_request.clone(),
             client_frame: false,
+            screenshot_dir: self.config.screenshot_dir.clone(),
             last: self.last.clone(),
         }
     }

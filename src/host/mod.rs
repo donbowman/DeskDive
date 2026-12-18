@@ -53,6 +53,8 @@ pub struct ExecutionReceipt {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub grounding_ms: Option<u64>,
     pub execution_ms: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub message: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -79,12 +81,17 @@ pub enum SubmissionOutcome {
 impl SubmissionOutcome {
     pub fn from_result(msg: ResultMsg, pending_review: Option<u64>, state: SessionState) -> Self {
         match msg {
-            ResultMsg::Executed { receipt, timings } => Self::Applied {
+            ResultMsg::Executed {
+                receipt,
+                timings,
+                message,
+            } => Self::Applied {
                 receipt: ExecutionReceipt {
                     observation_id: receipt.observation_id,
                     queued_ms: timings.queued.as_millis() as u64,
                     grounding_ms: timings.grounding.map(|d| d.as_millis() as u64),
                     execution_ms: timings.execution.as_millis() as u64,
+                    message,
                 },
                 verification: Assessment::NotRequested,
             },
@@ -94,6 +101,7 @@ impl SubmissionOutcome {
                     queued_ms: 0,
                     grounding_ms: None,
                     execution_ms: ev.elapsed.as_millis() as u64,
+                    message: None,
                 },
                 verification: Assessment::Evidence(ev.verdict),
             },
@@ -106,6 +114,7 @@ impl SubmissionOutcome {
                         .completed_at
                         .saturating_duration_since(receipt.started_at)
                         .as_millis() as u64,
+                    message: None,
                 },
                 verification: Assessment::Unavailable(reason),
             },

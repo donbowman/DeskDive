@@ -100,6 +100,7 @@ async fn deepseek_fast_and_reasoning_tool_round_trip() {
                             grounding: None,
                             execution: started_at.elapsed(),
                         },
+                        message: None,
                     };
                     tx.send(BrainInput::ToolResult {
                         command_id: envelope.command_id,
