@@ -1,6 +1,6 @@
 //! One in-flight operation. Only the owner polls this future, so cancellation
 //! never leaves a detached task able to inject input into a later generation.
-use std::future::Future;
+use std::{future::Future, path::PathBuf};
 use tokio_util::sync::CancellationToken;
 
 use crate::{
@@ -19,6 +19,7 @@ pub(super) struct Work {
     pub marker: Option<OverlayShape>,
     pub overlay: Arc<dyn Overlay>,
     pub capture_request: CaptureRequest,
+    pub screenshot_dir: Option<PathBuf>,
     pub last: Option<Observation>,
 }
 
@@ -183,6 +184,52 @@ impl Work {
                 None,
             ));
         }
+        if let Update::Ready(Action::SaveScreenshot { filename, region }) = &update {
+            if let Some(filename) = filename.as_deref() {
+                screenshot::validate_filename(filename).map_err(ControlError::InvalidRequest)?;
+            }
+            if let Some(region) = region {
+                screenshot::validate_region(*region).map_err(ControlError::InvalidRequest)?;
+            }
+            let started_at = Instant::now();
+            let filename = filename.clone();
+            let region = *region;
+            let observation = self.capture(self.capture_request.clone()).await?;
+            let frame = observation.frame.clone();
+            let screenshot_dir = self.screenshot_dir.clone();
+            let cancel = self.ctx.cancellation_token.clone();
+            let path = self
+                .wait(async move {
+                    tokio::task::spawn_blocking(move || {
+                        let directory =
+                            screenshot_dir.unwrap_or_else(screenshot::default_screenshot_dir);
+                        screenshot::save(
+                            &frame,
+                            &directory,
+                            filename.as_deref(),
+                            region,
+                            Some(&cancel),
+                        )
+                    })
+                    .await
+                    .map_err(|_| {
+                        ControlError::Desktop(DesktopError::Backend(
+                            "Screenshot writer unavailable".into(),
+                        ))
+                    })?
+                })
+                .await?;
+            let receipt = Receipt {
+                observation_id: observation.observation_id,
+                started_at,
+                completed_at: Instant::now(),
+            };
+            return Ok(executed_with_message(
+                receipt,
+                None,
+                Some(format!("Saved screenshot to {}", path.display())),
+            ));
+        }
         if matches!(update, Update::Ready(Action::Inspect { target: None })) {
             let started_at = Instant::now();
             let observation_id = self
@@ -323,6 +370,14 @@ impl Work {
 }
 
 pub(super) fn executed(receipt: Receipt, grounding: Option<Duration>) -> ResultMsg {
+    executed_with_message(receipt, grounding, None)
+}
+
+pub(super) fn executed_with_message(
+    receipt: Receipt,
+    grounding: Option<Duration>,
+    message: Option<String>,
+) -> ResultMsg {
     ResultMsg::Executed {
         timings: Timings {
             queued: Duration::ZERO,
@@ -330,5 +385,6 @@ pub(super) fn executed(receipt: Receipt, grounding: Option<Duration>) -> ResultM
             execution: receipt.completed_at.duration_since(receipt.started_at),
         },
         receipt,
+        message,
     }
 }

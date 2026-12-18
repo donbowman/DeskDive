@@ -330,3 +330,31 @@ async fn invalid_capture_constraints_never_default_to_an_unscoped_screenshot() {
     }
     assert!(!io.trace.lock().unwrap().contains(&"observe"));
 }
+
+#[tokio::test]
+async fn desktop_act_save_screenshot_writes_to_configured_directory() {
+    let dir = tempfile::tempdir().unwrap();
+    let io = Arc::new(Harness::default());
+    let mut cfg = support::config();
+    cfg.screenshot_dir = Some(dir.path().to_path_buf());
+    let control = io.start_with_config(cfg).await;
+    let replies = exchange(
+        &control,
+        &[call(
+            1,
+            "desktop_act",
+            json!({"action":{"save_screenshot":{"filename":"guide.png","region":{"x":0.25,"y":0.25,"width":0.5,"height":0.5}}}}),
+        )],
+    )
+    .await;
+    let structured = &replies[0]["result"]["structuredContent"];
+    assert_eq!(structured["status"], "executed");
+    assert!(
+        structured["message"]
+            .as_str()
+            .unwrap()
+            .contains("guide.png")
+    );
+    let saved = image::open(dir.path().join("guide.png")).unwrap();
+    assert_eq!((saved.width(), saved.height()), (32, 24));
+}

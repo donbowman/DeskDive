@@ -633,6 +633,7 @@ impl Owner {
             desktop: self.desktop.clone(),
             overlay: self.overlay.clone(),
             capture_request: self.capture_request.clone(),
+            screenshot_dir: self.config.screenshot_dir.clone(),
             last: self.last.clone(),
         }
     }
@@ -793,7 +794,10 @@ impl Owner {
                     return Ok(result);
                 }
                 let feedback = reply.command_id.is_some()
-                    && !matches!(update, Update::Ready(Action::Inspect { .. }));
+                    && !matches!(
+                        update,
+                        Update::Ready(Action::Inspect { .. } | Action::SaveScreenshot { .. })
+                    );
                 let result = work.execute(update).await?;
                 // Verification already supplies the post-action observation.
                 // Never label the pre-action frame as the Brain's next view.

@@ -187,6 +187,13 @@ fn tools() -> Value {
         "arrow":arrow,
         "label":label
     }});
+    let norm_rect = json!({
+        "type":"object",
+        "description":"Optional screen rectangle as fractions of the captured screen from top left (0,0) to bottom right (1,1), never pixels.",
+        "required":["x","y","width","height"],
+        "properties":{"x":{"type":"number","minimum":0,"maximum":1},"y":{"type":"number","minimum":0,"maximum":1},"width":{"type":"number","minimum":0,"maximum":1},"height":{"type":"number","minimum":0,"maximum":1}},
+        "additionalProperties":false
+    });
     let action = json!({
         "type":"object",
         "description":"Exactly one action key (for stopping or clearing overlays, use session_stop or overlay_annotate with shapes: []).",
@@ -205,7 +212,8 @@ fn tools() -> Value {
             "circle":circle,
             "box":box_shape,
             "arrow":arrow,
-            "label":label
+            "label":label,
+            "save_screenshot":{"type":"object","description":"Save a PNG screenshot into the configured screenshots directory. Optional filename and normalized region crop.","additionalProperties":false,"properties":{"filename":text,"region":norm_rect}}
         }
     });
     let update = json!({"type":"object","minProperties":1,"maxProperties":1,"additionalProperties":false,
@@ -366,9 +374,14 @@ async fn call(control: &ControlHandle, request: Value) -> Result<Value, Value> {
         .await
         .map_err(control_error)?;
     let data = match outcome {
-        ResultMsg::Executed { receipt, timings } => json!({
+        ResultMsg::Executed {
+            receipt,
+            timings,
+            message,
+        } => json!({
             "status":"executed", "observation_id":receipt.observation_id,
-            "timings":{"queued":timings.queued,"grounding":timings.grounding,"execution":timings.execution}
+            "timings":{"queued":timings.queued,"grounding":timings.grounding,"execution":timings.execution},
+            "message":message
         }),
         ResultMsg::Verified(evidence) => json!({
             "status":"verified","observation_id":evidence.observation_id,
@@ -467,8 +480,19 @@ mod tests {
         assert_eq!(action["type"], "object");
         let props = action["properties"].as_object().unwrap();
         for key in [
-            "text", "key", "click", "move", "drag", "scroll", "inspect", "wait", "circle", "box",
-            "arrow", "label",
+            "text",
+            "key",
+            "click",
+            "move",
+            "drag",
+            "scroll",
+            "inspect",
+            "wait",
+            "circle",
+            "box",
+            "arrow",
+            "label",
+            "save_screenshot",
         ] {
             assert!(props.contains_key(key), "missing action schema key {key}");
         }
@@ -489,6 +513,17 @@ mod tests {
             params::<Act>(json!({
                 "action": {
                     "circle": {"center": {"x": 0.25, "y": 0.25}, "radius_px": 10.0}
+                }
+            }))
+            .is_ok()
+        );
+        assert!(
+            params::<Act>(json!({
+                "action": {
+                    "save_screenshot": {
+                        "filename": "guide.png",
+                        "region": {"x": 0.1, "y": 0.2, "width": 0.5, "height": 0.6}
+                    }
                 }
             }))
             .is_ok()
