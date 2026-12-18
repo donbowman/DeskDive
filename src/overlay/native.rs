@@ -80,6 +80,25 @@ pub(super) trait Surfaces {
     fn capture_excluded(&self) -> ResultOf<bool> {
         Ok(false)
     }
+    /// Whether the surfaces are confirmed visible rather than hidden or
+    /// uncertain after a failed visibility rollback.
+    fn is_visible(&self) -> bool {
+        true
+    }
+    /// Whether the surfaces have a usable workspace. Native Wayland can
+    /// temporarily have no configured outputs during hotplug.
+    fn ready(&self) -> bool {
+        true
+    }
+    /// True when output geometry or configure state changed and the next
+    /// present must rebuild the full annotation canvas.
+    fn take_full_redraw(&mut self) -> bool {
+        false
+    }
+    /// Map the capture coordinate space in Scene onto the surface workspace.
+    fn map_scene(&self, scene: &Scene) -> ResultOf<Scene> {
+        Ok(scene.clone())
+    }
     fn workspace(&self) -> ResultOf<Rect>;
     /// The physical display hosting the Pill. Defaults to the whole
     /// workspace; platforms with several displays report the primary one
@@ -222,13 +241,31 @@ impl NativeOverlay {
     }
 
     pub fn with_options(options: HudOptions) -> ResultOf<Self> {
+        #[cfg(all(target_os = "linux", feature = "wayland"))]
+        if crate::overlay::uses_native_wayland(&crate::session::resolve()) {
+            return Self::wayland_with_options(options);
+        }
         #[cfg(target_os = "linux")]
-        let create = x11::Windows::new;
+        return Self::x11_with_options(options);
         #[cfg(target_os = "windows")]
-        let create = win32::Windows::new;
+        return Self::start(win32::Windows::new, options);
         #[cfg(target_os = "macos")]
-        let create = macos::Panels::new;
-        Self::start(create, options)
+        return Self::start(macos::Panels::new, options);
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(super) fn x11_with_options(options: HudOptions) -> ResultOf<Self> {
+        Self::start(super::x11::Windows::new, options)
+    }
+
+    #[cfg(all(target_os = "linux", feature = "wayland"))]
+    pub fn wayland() -> ResultOf<Self> {
+        Self::wayland_with_options(HudOptions::default())
+    }
+
+    #[cfg(all(target_os = "linux", feature = "wayland"))]
+    pub fn wayland_with_options(options: HudOptions) -> ResultOf<Self> {
+        Self::start(super::wayland::Windows::new, options)
     }
 
     fn start<S: Surfaces + 'static>(
@@ -544,9 +581,14 @@ impl<S: Surfaces> Hud<S> {
     }
 
     fn set_mapped(&mut self, visible: bool) -> ResultOf<()> {
-        if self.mapped != visible {
-            self.windows.set_visible(visible)?;
-            self.mapped = visible;
+        if visible {
+            if !self.mapped || !self.windows.is_visible() {
+                self.windows.set_visible(true)?;
+            }
+            self.mapped = true;
+        } else if self.mapped {
+            self.windows.set_visible(false)?;
+            self.mapped = false;
         }
         Ok(())
     }
@@ -589,11 +631,10 @@ impl<S: Surfaces> Hud<S> {
         if self.hidden != 0 || !self.mapped || self.pending_remap || self.deferred {
             return Ok(());
         }
-        let next = self
-            .layout
-            .as_ref()
-            .unwrap()
-            .interactive(&self.scene.as_ref().unwrap().pill);
+        let Some(layout) = self.layout.as_ref() else {
+            return Ok(());
+        };
+        let next = layout.interactive(&self.scene.as_ref().unwrap().pill);
         if self.displayed != Some(next) {
             let old_presented_at = self.pill_presented_time;
             self.pill_presented_time = self.windows.presentation_time()?;
@@ -688,11 +729,33 @@ impl<S: Surfaces> Hud<S> {
     }
 
     fn present(&mut self, scene: Scene, authoritative: bool) -> ResultOf<()> {
+        let scene = self.windows.map_scene(&scene)?;
+        if !self.windows.ready() {
+            let editing = authoritative && scene.pill == PillState::Editing;
+            if authoritative {
+                self.desired_editing = editing;
+                if !editing {
+                    self.command.clear();
+                }
+            }
+            if !matches!(scene.pill, PillState::Reviewing(_)) {
+                self.answered = None;
+            }
+            self.countdown = scene.pill.countdown(Instant::now());
+            self.scene = Some(scene);
+            self.layout = None;
+            self.canvas = None;
+            self.pill = None;
+            self.deferred = true;
+            return Ok(());
+        }
         let workspace = self.windows.workspace()?;
+        let forced_full = self.windows.take_full_redraw();
         let layout = self.layout(&scene)?;
         let transient = self.windows.supports_transient_canvas();
 
-        let full = workspace != self.workspace
+        let full = forced_full
+            || workspace != self.workspace
             || transient != self.transient
             || self.scene.as_ref().is_none_or(|old| {
                 (!scene.shapes.is_empty() && old.bounds != scene.bounds)
@@ -722,7 +785,7 @@ impl<S: Surfaces> Hud<S> {
         // Clear this flag only once the entire presentation has succeeded.
         self.deferred = true;
         if self.hidden == 0 {
-            self.pending_remap |= !self.mapped;
+            self.pending_remap |= !self.mapped || !self.windows.is_visible();
             self.paint(now, true, upload_canvas, false)?;
             self.deferred = false;
             if !self.mapped || self.pending_remap {
@@ -747,6 +810,9 @@ impl<S: Surfaces> Hud<S> {
     }
 
     fn paint(&mut self, now: Instant, repaint: bool, full: bool, pulse: bool) -> ResultOf<()> {
+        if self.layout.is_none() {
+            return Ok(());
+        }
         let repaint = self.retire_cues() || self.animation.expire_phase(now) || repaint;
         let state = &self.scene.as_ref().unwrap().pill;
         let layout = self.layout.as_ref().unwrap();

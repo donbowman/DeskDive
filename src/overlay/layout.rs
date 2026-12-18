@@ -26,6 +26,9 @@ pub(super) mod appkit_geometry {
     }
 }
 
+#[cfg(feature = "wayland")]
+pub(super) const MAX_PILL_WIDTH: u32 = 672;
+
 impl PillState {
     pub fn status(&self) -> &'static str {
         match self {

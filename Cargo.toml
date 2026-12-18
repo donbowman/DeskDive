@@ -12,9 +12,11 @@ license = "MIT OR Apache-2.0"
 default = []
 wayland = [
     "dep:libc",
+    "dep:memmap2",
     "dep:wayland-client",
     "dep:wayland-protocols",
     "dep:wayland-protocols-plasma",
+    "dep:wayland-protocols-wlr",
     "dep:xkbcommon-dl",
     "dep:zbus",
 ]
@@ -45,9 +47,11 @@ xxhash-rust = { version = "0.8", features = ["xxh3"] }
 
 [target.'cfg(target_os = "linux")'.dependencies]
 libc = { version = "0.2", optional = true }
+memmap2 = { version = "0.9", optional = true }
 wayland-client = { version = "0.31", optional = true }
 wayland-protocols = { version = "0.32", optional = true, features = ["client", "unstable", "staging"] }
 wayland-protocols-plasma = { version = "0.3", optional = true, features = ["client"] }
+wayland-protocols-wlr = { version = "0.3", optional = true, features = ["client"] }
 x11rb = { version = "0.13.2", default-features = false, features = ["randr", "render", "shape", "xfixes", "xinput", "xtest", "xkb", "composite", "shm", "image"] }
 xkbcommon-dl = { version = "0.4", optional = true }
 zbus = { version = "6.6", optional = true, default-features = false, features = ["tokio"] }
