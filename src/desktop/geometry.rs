@@ -1,5 +1,73 @@
 use super::{DesktopError, MonitorInfo, NormPoint, Rect};
 
+/// Axis ratios for an output whose logical size is reported in whole units.
+///
+/// xdg-output reports integer logical sizes, so the two axis ratios can sit
+/// slightly on either side of a fractional scale. Placement uses the smaller
+/// ratio to keep native captures from overlapping, while display coordinates
+/// keep their own inferred or compositor-reported scale.
+#[cfg(any(feature = "wayland", test))]
+fn axis_ratios(logical: Rect, native: (u32, u32)) -> Result<(f64, f64), DesktopError> {
+    if logical.width == 0 || logical.height == 0 || native.0 == 0 || native.1 == 0 {
+        return Err(DesktopError::Backend(
+            "invalid logical or native monitor size".into(),
+        ));
+    }
+    let sx = f64::from(native.0) / f64::from(logical.width);
+    let sy = f64::from(native.1) / f64::from(logical.height);
+    if !sx.is_finite() || !sy.is_finite() || sx <= 0.0 || sy <= 0.0 || (sx - sy).abs() > 0.1 {
+        return Err(DesktopError::Backend(format!(
+            "inconsistent logical and native geometry (scale {sx:.4} vs {sy:.4})"
+        )));
+    }
+    Ok((sx, sy))
+}
+
+/// Lower-bound scale used only to place native captures on a shared pixel grid.
+///
+/// It deliberately does not drive `MonitorInfo::scale_factor`: using the
+/// rounded-down ratio for logical coordinates drifts by a pixel on ordinary
+/// fractional layouts.
+#[cfg(any(feature = "wayland", test))]
+pub(crate) fn placement_scale(logical: Rect, native: (u32, u32)) -> Result<f64, DesktopError> {
+    let (sx, sy) = axis_ratios(logical, native)?;
+    Ok(sx.min(sy))
+}
+
+/// Inferred display scale for compositors that do not report an exact one.
+///
+/// Averaging the axis ratios matches the logical-size estimate used by the
+/// fallback and overlay paths; it is kept separate from `placement_scale`.
+#[cfg(any(feature = "wayland", test))]
+pub(crate) fn inferred_display_scale(
+    logical: Rect,
+    native: (u32, u32),
+) -> Result<f64, DesktopError> {
+    let (sx, sy) = axis_ratios(logical, native)?;
+    Ok((sx + sy) * 0.5)
+}
+
+/// Validate a compositor-reported or inferred display scale without rewriting it.
+#[cfg(any(feature = "wayland", test))]
+pub(crate) fn display_scale(
+    logical: Rect,
+    native: (u32, u32),
+    scale: f64,
+) -> Result<f64, DesktopError> {
+    let (sx, sy) = axis_ratios(logical, native)?;
+    if !scale.is_finite() || scale <= 0.0 {
+        return Err(DesktopError::Backend(format!(
+            "invalid monitor scale {scale}"
+        )));
+    }
+    if (scale - sx).abs() > 0.1 || (scale - sy).abs() > 0.1 {
+        return Err(DesktopError::Backend(format!(
+            "inconsistent logical and native geometry for scale {scale}"
+        )));
+    }
+    Ok(scale)
+}
+
 /// Logical coordinates are local to one monitor. Dividing global offsets by a
 /// monitor's scale would move the origin at every mixed-DPI boundary.
 #[derive(Debug, Clone, PartialEq)]
@@ -207,6 +275,101 @@ mod tests {
                 .to_pixel(Rect { width: 0, ..b })
                 .is_err()
         );
+    }
+
+    #[test]
+    fn placement_scale_uses_the_lower_axis_ratio() {
+        let rect = |width, height| Rect {
+            x: 0,
+            y: 0,
+            width,
+            height,
+        };
+        // Rotated 2560x1440 at 1.2: logical height rounds 2133.33 down.
+        let rotated = placement_scale(rect(1200, 2133), (1440, 2560)).unwrap();
+        assert!((rotated - 1.2).abs() < 1e-12, "{rotated}");
+        // Same output unrotated: logical width rounds 2133.33 down.
+        let unrotated = placement_scale(rect(2133, 1200), (2560, 1440)).unwrap();
+        assert!((unrotated - 1.2).abs() < 1e-12, "{unrotated}");
+        let mixed = placement_scale(rect(2457, 1029), (3440, 1440)).unwrap();
+        assert!((mixed - 1440.0 / 1029.0).abs() < 1e-12, "{mixed}");
+        assert!(placement_scale(rect(1200, 0), (1440, 0)).is_err());
+        assert!(placement_scale(rect(1920, 1080), (1920, 1920)).is_err());
+    }
+
+    #[test]
+    fn inferred_display_scale_matches_fallback_coordinates() {
+        let rect = |width, height| Rect {
+            x: 0,
+            y: 0,
+            width,
+            height,
+        };
+        let rotated = inferred_display_scale(rect(1200, 2133), (1440, 2560)).unwrap();
+        assert!((rotated - 1.2000937646507266).abs() < 1e-12, "{rotated}");
+        let expected = (3840.0 / 2560.0 + 1600.0 / 1067.0) * 0.5;
+        let inferred = inferred_display_scale(rect(2560, 1067), (3840, 1600)).unwrap();
+        assert!((inferred - expected).abs() < 1e-12, "{inferred}");
+        let info = MonitorInfo {
+            id: "main".into(),
+            bounds: Rect {
+                x: 0,
+                y: 0,
+                width: 3840,
+                height: 1600,
+            },
+            scale_factor: inferred,
+            primary: true,
+            work_area: None,
+        };
+        assert_eq!(info.logical_bounds().width, 2560);
+        let mapper = CoordinateMapper::new(vec![info]).unwrap();
+        let point = mapper
+            .from_logical(
+                None,
+                &LogicalPoint {
+                    monitor_id: "main".into(),
+                    x: 1400.0,
+                    y: 0.0,
+                },
+            )
+            .unwrap();
+        assert_eq!(mapper.to_physical(None, point).unwrap(), (2100, 0));
+        assert!(inferred_display_scale(rect(1200, 0), (1440, 0)).is_err());
+    }
+
+    #[test]
+    fn display_scale_preserves_reported_fractional_scales() {
+        let rect = |width, height| Rect {
+            x: 0,
+            y: 0,
+            width,
+            height,
+        };
+        // Mixed-direction rounding: sx > 1.4 > sy. A genuine reported 1.4
+        // must survive instead of collapsing to the smaller ratio 1.3994169.
+        let mixed = rect(2457, 1029);
+        let reported = display_scale(mixed, (3440, 1440), 1.4).unwrap();
+        assert!((reported - 1.4).abs() < 1e-12, "{reported}");
+        let info = MonitorInfo {
+            id: "main".into(),
+            bounds: Rect {
+                x: 0,
+                y: 0,
+                width: 3440,
+                height: 1440,
+            },
+            scale_factor: reported,
+            primary: true,
+            work_area: None,
+        };
+        assert_eq!(info.logical_bounds().width, 2457);
+        // A configured fractional scale below its rounded-down geometry ratios
+        // is preserved.
+        let configured = display_scale(rect(1371, 771), (1920, 1080), 1.4).unwrap();
+        assert!((configured - 1.4).abs() < 1e-12, "{configured}");
+        assert!(display_scale(rect(1200, 2133), (1440, 2560), f64::NAN).is_err());
+        assert!(display_scale(rect(1200, 2133), (1440, 2560), 1.8).is_err());
     }
 
     #[test]

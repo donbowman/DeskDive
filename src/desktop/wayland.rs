@@ -879,7 +879,28 @@ struct MonitorFact {
     name: String,
     logical: Rect,
     native: (u32, u32),
+    /// Display scale reported by the compositor or inferred for fallback and
+    /// overlay. Placement derives its own lower-bound scale from geometry so
+    /// capture, fallback and overlay share one pixel grid without changing
+    /// logical coordinate mapping.
     scale: f64,
+}
+
+fn annotate_backend(prefix: &str, error: DesktopError) -> DesktopError {
+    match error {
+        DesktopError::Backend(message) => DesktopError::Backend(format!("{prefix}: {message}")),
+        other => other,
+    }
+}
+
+fn snap_ceil(value: f64) -> f64 {
+    const EPSILON: f64 = 1e-6;
+    let rounded = value.round();
+    if (value - rounded).abs() <= EPSILON {
+        rounded
+    } else {
+        value.ceil()
+    }
 }
 
 fn place_monitors(mut facts: Vec<MonitorFact>) -> Result<Vec<WaylandMonitor>, DesktopError> {
@@ -888,47 +909,42 @@ fn place_monitors(mut facts: Vec<MonitorFact>) -> Result<Vec<WaylandMonitor>, De
     }
     let left = facts.iter().map(|f| f.logical.x).min().unwrap();
     let top = facts.iter().map(|f| f.logical.y).min().unwrap();
-    let mut peak_x = 0.0_f64;
-    let mut peak_y = 0.0_f64;
-    for fact in &facts {
-        if !fact.scale.is_finite() || fact.scale <= 0.0 {
-            return Err(DesktopError::Backend(format!(
-                "monitor {} has invalid scale {}",
-                fact.name, fact.scale
-            )));
-        }
+    let mut peak = 0.0_f64;
+    for fact in &mut facts {
         if fact.logical.width == 0 || fact.logical.height == 0 {
             return Err(DesktopError::Backend(format!(
                 "monitor {} has an empty logical rectangle",
                 fact.name
             )));
         }
-        peak_x = peak_x
-            .max(fact.scale)
-            .max(f64::from(fact.native.0) / f64::from(fact.logical.width));
-        peak_y = peak_y
-            .max(fact.scale)
-            .max(f64::from(fact.native.1) / f64::from(fact.logical.height));
+        if fact.native.0 == 0 || fact.native.1 == 0 {
+            return Err(DesktopError::Backend(format!(
+                "monitor {} has invalid native size {}x{}",
+                fact.name, fact.native.0, fact.native.1
+            )));
+        }
+        let context = format!("monitor {}", fact.name);
+        let display = display_scale(fact.logical, fact.native, fact.scale)
+            .map_err(|error| annotate_backend(&context, error))?;
+        let placement = placement_scale(fact.logical, fact.native)
+            .map_err(|error| annotate_backend(&context, error))?;
+        peak = peak.max(placement);
+        fact.scale = display;
     }
-    if !peak_x.is_finite() || !peak_y.is_finite() || peak_x <= 0.0 || peak_y <= 0.0 {
+    if !peak.is_finite() || peak <= 0.0 {
         return Err(DesktopError::Backend("invalid monitor scale factor".into()));
     }
     facts.sort_by(|a, b| {
-        (a.logical.x, a.logical.y, &a.name).cmp(&(b.logical.x, b.logical.y, &b.name))
+        (a.logical.y, a.logical.x, &a.name).cmp(&(b.logical.y, b.logical.x, &b.name))
     });
-    let mut monitors = Vec::with_capacity(facts.len());
+    let mut monitors: Vec<WaylandMonitor> = Vec::with_capacity(facts.len());
     for (index, fact) in facts.into_iter().enumerate() {
         let (width, height) = fact.native;
-        if width == 0 || height == 0 {
-            return Err(DesktopError::Backend(format!(
-                "monitor {} has invalid native size {width}x{height}",
-                fact.name
-            )));
-        }
         // Ceil placement so rounded-down xdg-output logical sizes cannot make
-        // a native-width monitor intrude into its neighbour.
-        let x = ((i64::from(fact.logical.x) - i64::from(left)) as f64 * peak_x).ceil();
-        let y = ((i64::from(fact.logical.y) - i64::from(top)) as f64 * peak_y).ceil();
+        // a native-width monitor intrude into its neighbour. Snap exact
+        // integer products first so floating-point noise cannot add a pixel.
+        let x = snap_ceil((i64::from(fact.logical.x) - i64::from(left)) as f64 * peak);
+        let y = snap_ceil((i64::from(fact.logical.y) - i64::from(top)) as f64 * peak);
         if !x.is_finite()
             || !y.is_finite()
             || x < f64::from(i32::MIN)
@@ -941,12 +957,58 @@ fn place_monitors(mut facts: Vec<MonitorFact>) -> Result<Vec<WaylandMonitor>, De
                 fact.name
             )));
         }
-        let bounds = Rect {
-            x: x.round() as i32,
-            y: y.round() as i32,
+        let mut xi = x.round() as i64;
+        let mut yi = y.round() as i64;
+        let wi = i64::from(width);
+        let hi = i64::from(height);
+        let mut bounds = Rect {
+            x: xi as i32,
+            y: yi as i32,
             width,
             height,
         };
+        while let Some(other) = monitors
+            .iter()
+            .find(|monitor| overlaps(monitor.info.bounds, bounds))
+        {
+            let other_bounds = other.info.bounds;
+            let other_logical = other.logical;
+            let ox = i64::from(other_bounds.x);
+            let oy = i64::from(other_bounds.y);
+            let right = ox + i64::from(other_bounds.width);
+            let bottom = oy + i64::from(other_bounds.height);
+            let logically_left = i64::from(fact.logical.x) + i64::from(fact.logical.width)
+                <= i64::from(other_logical.x);
+            let logically_above = i64::from(fact.logical.y) + i64::from(fact.logical.height)
+                <= i64::from(other_logical.y);
+            let logically_below = i64::from(fact.logical.y)
+                >= i64::from(other_logical.y) + i64::from(other_logical.height);
+            if logically_above {
+                yi = yi.min(oy - hi);
+            } else if logically_below {
+                yi = yi.max(bottom);
+            } else if logically_left {
+                xi = xi.min(ox - wi);
+            } else {
+                xi = xi.max(right);
+            }
+            if xi < i64::from(i32::MIN)
+                || xi > i64::from(i32::MAX)
+                || yi < i64::from(i32::MIN)
+                || yi > i64::from(i32::MAX)
+            {
+                return Err(DesktopError::Backend(format!(
+                    "monitor {} overlaps another monitor",
+                    fact.name
+                )));
+            }
+            bounds = Rect {
+                x: xi as i32,
+                y: yi as i32,
+                width,
+                height,
+            };
+        }
         if bounds.x.checked_add_unsigned(width - 1).is_none()
             || bounds.y.checked_add_unsigned(height - 1).is_none()
         {
@@ -1121,10 +1183,19 @@ fn capture_kwin_region(
                 monitor.info.bounds.height
             )));
         }
-        if (captured.scale - monitor.info.scale_factor).abs() > 0.02 {
+        let captured_scale =
+            display_scale(monitor.logical, captured.image.dimensions(), captured.scale).map_err(
+                |error| {
+                    annotate_backend(
+                        &format!("KWin ScreenShot2 screen {}", monitor.info.id),
+                        error,
+                    )
+                },
+            )?;
+        if (captured_scale - monitor.info.scale_factor).abs() > 0.02 {
             return Err(DesktopError::Backend(format!(
                 "KWin ScreenShot2 screen {} changed scale from {} to {}",
-                monitor.info.id, monitor.info.scale_factor, captured.scale
+                monitor.info.id, monitor.info.scale_factor, captured_scale
             )));
         }
         copy_monitor(&mut canvas, bounds, &captured.image, monitor.info.bounds);
@@ -1973,7 +2044,7 @@ mod tests {
         let bottom = find("bottom");
         assert_eq!(left.info.bounds, logical(0, 0, 3840, 1600));
         assert_eq!(right.info.bounds, logical(4608, 0, 1440, 2560));
-        assert_eq!(bottom.info.bounds, logical(1721, 1921, 1600, 900));
+        assert_eq!(bottom.info.bounds, logical(1721, 1920, 1600, 900));
         assert_eq!(right.info.scale_factor, 1.2);
         assert!(left.info.primary && !right.info.primary);
         for (i, a) in monitors.iter().enumerate() {
@@ -1986,8 +2057,155 @@ mod tests {
                 );
             }
         }
-        assert_eq!(monitor_union(&monitors).unwrap(), logical(0, 0, 6048, 2821));
+        assert_eq!(monitor_union(&monitors).unwrap(), logical(0, 0, 6048, 2820));
         assert_eq!(logical_union(&monitors).unwrap(), logical(0, 0, 5040, 2500));
+    }
+
+    #[test]
+    fn live_mixed_dpi_placement_ignores_the_averaged_inflated_scale() {
+        let logical = |x, y, width, height| Rect {
+            x,
+            y,
+            width,
+            height,
+        };
+        let monitors = place_monitors(vec![
+            MonitorFact {
+                name: "DP-2".into(),
+                logical: logical(0, 0, 3840, 1600),
+                native: (3840, 1600),
+                scale: 1.0,
+            },
+            MonitorFact {
+                name: "DP-3".into(),
+                logical: logical(3840, 0, 1200, 2133),
+                native: (1440, 2560),
+                scale: 1.2000937646507266,
+            },
+            MonitorFact {
+                name: "HDMI-A-1".into(),
+                logical: logical(1434, 1600, 1600, 900),
+                native: (1600, 900),
+                scale: 1.0,
+            },
+        ])
+        .unwrap();
+        let find = |id: &str| monitors.iter().find(|m| m.info.id == id).unwrap();
+        let right = find("DP-3");
+        let bottom = find("HDMI-A-1");
+        assert_eq!(right.info.bounds, logical(4608, 0, 1440, 2560));
+        // Display scale is kept separate from placement, so an inferred average
+        // is not rewritten even though placement uses the 1.2 lower bound.
+        assert!((right.info.scale_factor - 1.2000937646507266).abs() < 1e-12);
+        assert_eq!(right.info.logical_bounds().width, 1200);
+        assert_eq!(right.info.logical_bounds().height, 2133);
+        assert_eq!(bottom.info.bounds, logical(1721, 1920, 1600, 900));
+        assert_eq!(monitor_union(&monitors).unwrap(), logical(0, 0, 6048, 2820));
+        for (i, a) in monitors.iter().enumerate() {
+            for b in &monitors[i + 1..] {
+                assert!(
+                    !overlaps(a.info.bounds, b.info.bounds),
+                    "{} overlaps {}",
+                    a.info.id,
+                    b.info.id
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn staggered_vertical_monitors_do_not_shift_sideways() {
+        let logical = |x, y| Rect {
+            x,
+            y,
+            width: 1029,
+            height: 2457,
+        };
+        let monitors = place_monitors(vec![
+            MonitorFact {
+                name: "lower".into(),
+                logical: logical(0, 2457),
+                native: (1440, 3440),
+                scale: 1.4,
+            },
+            MonitorFact {
+                name: "upper".into(),
+                logical: logical(100, 0),
+                native: (1440, 3440),
+                scale: 1.4,
+            },
+        ])
+        .unwrap();
+        let find = |id: &str| monitors.iter().find(|m| m.info.id == id).unwrap();
+        let upper = find("upper");
+        let lower = find("lower");
+        assert_eq!(
+            upper.info.bounds,
+            Rect {
+                x: 140,
+                y: 0,
+                width: 1440,
+                height: 3440,
+            }
+        );
+        assert_eq!(
+            lower.info.bounds,
+            Rect {
+                x: 0,
+                y: 3440,
+                width: 1440,
+                height: 3440,
+            }
+        );
+        assert!(!overlaps(upper.info.bounds, lower.info.bounds));
+        assert_eq!(
+            monitor_union(&monitors).unwrap(),
+            Rect {
+                x: 0,
+                y: 0,
+                width: 1580,
+                height: 6880,
+            }
+        );
+    }
+
+    #[test]
+    fn inferred_display_scale_preserves_logical_coordinates() {
+        let logical = Rect {
+            x: 0,
+            y: 0,
+            width: 2560,
+            height: 1067,
+        };
+        let native = (3840, 1600);
+        let scale = inferred_display_scale(logical, native).unwrap();
+        let outputs = vec![LogicalOutput {
+            name: "main".into(),
+            logical,
+            native,
+            scale,
+        }];
+        let overlay = overlay_monitors(&outputs).unwrap();
+        let fallback = fallback_monitors_from_outputs(&outputs).unwrap();
+        assert_eq!(
+            overlay,
+            fallback.iter().map(|m| m.info.clone()).collect::<Vec<_>>()
+        );
+        let info = &overlay[0];
+        assert_eq!(info.logical_bounds().width, 2560);
+        assert!((info.scale_factor - scale).abs() < 1e-12);
+        let mapper = CoordinateMapper::new(vec![info.clone()]).unwrap();
+        let point = mapper
+            .from_logical(
+                None,
+                &LogicalPoint {
+                    monitor_id: "main".into(),
+                    x: 1400.0,
+                    y: 0.0,
+                },
+            )
+            .unwrap();
+        assert_eq!(mapper.to_physical(None, point).unwrap(), (2100, 0));
     }
 
     #[test]
@@ -2020,6 +2238,210 @@ mod tests {
         assert_eq!(monitors[0].info.bounds.width, 1920);
         assert!(monitors[1].info.bounds.x >= 1920, "{monitors:?}");
         assert!(!overlaps(monitors[0].info.bounds, monitors[1].info.bounds));
+    }
+
+    #[test]
+    fn cumulative_logical_rounding_does_not_overlap_adjacent_monitors() {
+        let mut horizontal = Vec::new();
+        let mut vertical = Vec::new();
+        for i in 0..3 {
+            let x = i * 1371;
+            let y = i * 771;
+            horizontal.push(MonitorFact {
+                name: format!("h{i}"),
+                logical: Rect {
+                    x,
+                    y: 0,
+                    width: 1371,
+                    height: 771,
+                },
+                native: (1920, 1080),
+                scale: 1.4,
+            });
+            vertical.push(MonitorFact {
+                name: format!("v{i}"),
+                logical: Rect {
+                    x: 0,
+                    y,
+                    width: 1371,
+                    height: 771,
+                },
+                native: (1920, 1080),
+                scale: 1.4,
+            });
+        }
+        let horizontal = place_monitors(horizontal).unwrap();
+        assert_eq!(
+            horizontal
+                .iter()
+                .map(|m| m.info.bounds.x)
+                .collect::<Vec<_>>(),
+            [0, 1920, 3840]
+        );
+        assert_eq!(horizontal[0].info.scale_factor, 1.4);
+        let vertical = place_monitors(vertical).unwrap();
+        assert_eq!(
+            vertical.iter().map(|m| m.info.bounds.y).collect::<Vec<_>>(),
+            [0, 1080, 2160]
+        );
+        for monitors in [&horizontal, &vertical] {
+            for (i, a) in monitors.iter().enumerate() {
+                for b in &monitors[i + 1..] {
+                    assert!(
+                        !overlaps(a.info.bounds, b.info.bounds),
+                        "{} overlaps {}",
+                        a.info.id,
+                        b.info.id
+                    );
+                }
+            }
+        }
+
+        let pair = place_monitors(vec![
+            MonitorFact {
+                name: "left".into(),
+                logical: Rect {
+                    x: 0,
+                    y: 0,
+                    width: 1462,
+                    height: 822,
+                },
+                native: (2560, 1440),
+                scale: 1.75,
+            },
+            MonitorFact {
+                name: "right".into(),
+                logical: Rect {
+                    x: 1462,
+                    y: 0,
+                    width: 1462,
+                    height: 822,
+                },
+                native: (2560, 1440),
+                scale: 1.75,
+            },
+        ])
+        .unwrap();
+        assert_eq!(pair[1].info.bounds.x, 2560);
+        assert!(!overlaps(pair[0].info.bounds, pair[1].info.bounds));
+    }
+
+    #[test]
+    fn mixed_direction_rounding_preserves_reported_scale_without_overlap() {
+        let monitors = place_monitors(vec![
+            MonitorFact {
+                name: "left".into(),
+                logical: Rect {
+                    x: 0,
+                    y: 0,
+                    width: 2457,
+                    height: 1029,
+                },
+                native: (3440, 1440),
+                scale: 1.4,
+            },
+            MonitorFact {
+                name: "right".into(),
+                logical: Rect {
+                    x: 2457,
+                    y: 0,
+                    width: 2457,
+                    height: 1029,
+                },
+                native: (3440, 1440),
+                scale: 1.4,
+            },
+        ])
+        .unwrap();
+        assert!((monitors[0].info.scale_factor - 1.4).abs() < 1e-12);
+        assert_eq!(monitors[0].info.logical_bounds().width, 2457);
+        assert_eq!(monitors[1].info.bounds.x, 3440);
+        assert!(!overlaps(monitors[0].info.bounds, monitors[1].info.bounds));
+    }
+
+    #[test]
+    fn snap_ceil_snaps_floating_noise_for_integer_products() {
+        assert_eq!(snap_ceil(1600.0 * 1.1), 1760.0);
+        let monitors = place_monitors(vec![
+            MonitorFact {
+                name: "left".into(),
+                logical: Rect {
+                    x: 0,
+                    y: 0,
+                    width: 1600,
+                    height: 900,
+                },
+                native: (1760, 990),
+                scale: 1.1,
+            },
+            MonitorFact {
+                name: "right".into(),
+                logical: Rect {
+                    x: 1600,
+                    y: 0,
+                    width: 1600,
+                    height: 900,
+                },
+                native: (1760, 990),
+                scale: 1.1,
+            },
+        ])
+        .unwrap();
+        assert_eq!(monitors[1].info.bounds.x, 1760);
+    }
+
+    #[test]
+    fn capture_and_overlay_share_placement_scale_for_fractional_displays() {
+        let logical = |x| Rect {
+            x,
+            y: 0,
+            width: 1707,
+            height: 960,
+        };
+        let native = (2560, 1440);
+        let scale = inferred_display_scale(logical(0), native).unwrap();
+        let outputs = vec![
+            LogicalOutput {
+                name: "left".into(),
+                logical: logical(0),
+                native,
+                scale,
+            },
+            LogicalOutput {
+                name: "right".into(),
+                logical: logical(1707),
+                native,
+                scale,
+            },
+        ];
+        let overlay = overlay_monitors(&outputs).unwrap();
+        let fallback = fallback_monitors_from_outputs(&outputs).unwrap();
+        assert_eq!(
+            overlay,
+            fallback.iter().map(|m| m.info.clone()).collect::<Vec<_>>()
+        );
+        assert_eq!(fallback[1].info.bounds.x, 2560);
+        assert!((overlay[0].scale_factor - scale).abs() < 1e-12);
+        let reported = place_monitors(vec![
+            MonitorFact {
+                name: "left".into(),
+                logical: logical(0),
+                native,
+                scale: 1.5,
+            },
+            MonitorFact {
+                name: "right".into(),
+                logical: logical(1707),
+                native,
+                scale: 1.5,
+            },
+        ])
+        .unwrap();
+        assert_eq!(
+            reported.iter().map(|m| m.info.bounds).collect::<Vec<_>>(),
+            fallback.iter().map(|m| m.info.bounds).collect::<Vec<_>>()
+        );
+        assert_eq!(reported[0].info.scale_factor, 1.5);
     }
 
     #[test]

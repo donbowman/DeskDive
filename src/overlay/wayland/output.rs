@@ -4,7 +4,9 @@ use super::{
     Rect, ResultOf, TIMEOUT, backend,
     display::{Display, State},
 };
-use crate::desktop::{kwin::LogicalOutput, wayland::overlay_monitors};
+use crate::desktop::{
+    DesktopError, inferred_display_scale, kwin::LogicalOutput, wayland::overlay_monitors,
+};
 use wayland_client::{
     Connection, Dispatch, Proxy, QueueHandle, WEnum, delegate_noop,
     protocol::wl_output::{self, WlOutput},
@@ -36,21 +38,23 @@ pub(super) struct Output {
 }
 
 impl Output {
-    fn facts(&self) -> LogicalOutput {
+    fn facts(&self) -> Result<LogicalOutput, DesktopError> {
         let (w, h) = self.mode;
         let (w, h) = if self.rotated { (h, w) } else { (w, h) };
         let (width, height) = self.size.unwrap_or((w / self.scale, h / self.scale));
-        LogicalOutput {
+        let logical = Rect {
+            x: self.position.0,
+            y: self.position.1,
+            width,
+            height,
+        };
+        let scale = inferred_display_scale(logical, (w, h))?;
+        Ok(LogicalOutput {
             name: self.name.clone(),
-            logical: Rect {
-                x: self.position.0,
-                y: self.position.1,
-                width,
-                height,
-            },
+            logical,
             native: (w, h),
-            scale: (w as f64 / width as f64 + h as f64 / height as f64) * 0.5,
-        }
+            scale,
+        })
     }
 }
 
@@ -97,7 +101,11 @@ impl Display {
             self.sync(TIMEOUT)?;
         }
         let outputs = &self.state.outputs;
-        let facts: Vec<_> = outputs.iter().map(Output::facts).collect();
+        let facts: Vec<_> = outputs
+            .iter()
+            .map(Output::facts)
+            .collect::<Result<_, _>>()
+            .map_err(backend)?;
         let monitors = overlay_monitors(&facts).map_err(backend)?;
         Ok(monitors
             .into_iter()

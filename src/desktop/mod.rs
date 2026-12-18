@@ -13,6 +13,8 @@ mod driver;
 pub mod fake;
 pub mod focus;
 mod geometry;
+#[cfg(feature = "wayland")]
+pub(crate) use geometry::{display_scale, inferred_display_scale, placement_scale};
 #[cfg(all(target_os = "linux", feature = "wayland"))]
 pub mod kwin;
 #[cfg(target_os = "macos")]

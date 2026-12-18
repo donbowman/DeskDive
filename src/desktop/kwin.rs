@@ -17,7 +17,7 @@ use wayland_client::{
 };
 use wayland_protocols::xdg::xdg_output::zv1::client::{zxdg_output_manager_v1, zxdg_output_v1};
 
-use super::{DesktopError, Rect};
+use super::{DesktopError, Rect, inferred_display_scale};
 
 pub const KWIN_DESKTOP_FILE: &str = "deskdive.desktop";
 pub const DBUS_RESTRICTED_FIELD: &str = "X-KDE-DBUS-Restricted-Interfaces";
@@ -1013,22 +1013,17 @@ fn logical_outputs(outputs: &[DiscoveryOutput]) -> Result<Vec<LogicalOutput>, De
                 "KWin output {name} reports an invalid native size {native_width}x{native_height}"
             )));
         }
-        let sx = f64::from(native_width) / f64::from(width);
-        let sy = f64::from(native_height) / f64::from(height);
-        let scale = (sx + sy) / 2.0;
-        if !scale.is_finite() || scale <= 0.0 || (sx - sy).abs() > 0.1 {
-            return Err(unavailable(format!(
-                "KWin output {name} has inconsistent logical and native geometry"
-            )));
-        }
+        let logical = Rect {
+            x,
+            y,
+            width: width as u32,
+            height: height as u32,
+        };
+        let scale = inferred_display_scale(logical, (native_width, native_height))
+            .map_err(|error| unavailable(format!("KWin output {name}: {error}")))?;
         live.push(LogicalOutput {
             name: name.clone(),
-            logical: Rect {
-                x,
-                y,
-                width: width as u32,
-                height: height as u32,
-            },
+            logical,
             native: (native_width, native_height),
             scale,
         });
