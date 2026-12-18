@@ -37,6 +37,7 @@ pub(in crate::models) struct Live {
     motor: super::MotorMode,
     transport: Transport,
     model: String,
+    image_limit: u32,
 }
 
 enum Destination {
@@ -54,6 +55,7 @@ impl Live {
         key: Option<&str>,
         motor: super::MotorMode,
     ) -> Result<Self, ModelError> {
+        let image_limit = media::resolve_image_limit(profile.image_limit)?;
         let base = profile.endpoint_url()?;
         let mut url =
             Url::parse(base).map_err(|_| ModelError::Config("Invalid Gemini endpoint".into()))?;
@@ -71,6 +73,7 @@ impl Live {
             motor,
             transport,
             model: format!("models/{}", model.trim_start_matches("models/")),
+            image_limit,
         })
     }
 
@@ -94,7 +97,10 @@ impl Live {
             return Err(ModelError::Protocol("Expected Gemini setupComplete".into()));
         }
 
-        let mut session = Session::default();
+        let mut session = Session {
+            image_limit: Some(self.image_limit),
+            ..Session::default()
+        };
         let mut open = true;
         let mut ready_frame: Option<EncodedFrame> = None;
         let mut next_frame = Instant::now();
@@ -262,6 +268,7 @@ fn decode_audio(data: &Value) -> Result<Pcm, ModelError> {
 
 #[derive(Default)]
 struct Session {
+    image_limit: Option<u32>,
     audio: bool,
     encoding: FuturesUnordered<BoxFuture<'static, EncodedFrame>>,
     awaiting_turn: bool,
@@ -280,12 +287,13 @@ struct Session {
 impl Session {
     fn admit_latest(&mut self) {
         if let Some((observation, revision)) = self.latest.take() {
+            let image_limit = self.image_limit.unwrap_or(media::DEFAULT_IMAGE_LIMIT);
             self.encoding.push(
                 async move {
                     (
                         observation.observation_id,
                         revision,
-                        media::jpeg(observation.frame, 1024).await,
+                        media::jpeg(observation.frame, image_limit).await,
                     )
                 }
                 .boxed(),

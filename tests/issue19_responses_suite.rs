@@ -70,6 +70,7 @@ fn profile(listener: &TcpListener) -> ProfileConfig {
         api_key_env: None,
         thinking: None,
         reasoning_effort: None,
+        image_limit: None,
     }
 }
 
@@ -670,6 +671,30 @@ async fn refusals_are_emitted_and_replayed_once_with_or_without_deltas() {
 }
 
 #[tokio::test]
+async fn responses_profile_image_limit_overrides_default_resizing() {
+    let listener = bind().await;
+    let mut local = profile(&listener);
+    local.image_limit = Some(400);
+    let brain = brain::build(&local, None).unwrap();
+    let server = tokio::spawn(async move {
+        let (socket, body) = responses_request(&listener).await;
+        assert_eq!(
+            body["input"][0]["content"][0],
+            json!({"type":"input_text","text":"read"})
+        );
+        assert_frame(&body["input"][0]["content"][1], (400, 200));
+        sse(socket, &[json!({"type":"response.completed"})]).await;
+    });
+    let events = run(
+        &*brain,
+        vec![BrainInput::Text("read".into()), frame(9, 1024, 512)],
+    )
+    .await;
+    assert_eq!(events, [BrainEvent::Finished]);
+    server.await.unwrap();
+}
+
+#[tokio::test]
 async fn local_responses_streams_visible_text_and_replays_the_accepted_screen_and_answer() {
     let listener = bind().await;
     let mut config = RoutingConfig::default();
@@ -701,7 +726,7 @@ async fn local_responses_streams_visible_text_and_replays_the_accepted_screen_an
             input["content"][0],
             json!({"type":"input_text","text":"Where?"})
         );
-        assert_frame(&input["content"][1], (512, 256));
+        assert_frame(&input["content"][1], (1568, 784));
 
         socket
             .write_all(
@@ -748,7 +773,7 @@ data: {"type":"response.completed"}
         );
         sse(socket, &[json!({"type":"response.completed"})]).await;
     });
-    let input = stream::iter([BrainInput::Text("Where?".into()), frame(4, 1024, 512)]).boxed();
+    let input = stream::iter([BrainInput::Text("Where?".into()), frame(4, 2048, 1024)]).boxed();
     let mut out = brain.open(context(), input);
     assert_eq!(
         out.try_next().await.unwrap(),

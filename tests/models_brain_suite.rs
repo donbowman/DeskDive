@@ -64,6 +64,7 @@ fn profile(listener: &TcpListener, adapter: &str) -> ProfileConfig {
         endpoint: Some(format!("http://{}/v1", listener.local_addr().unwrap())),
         thinking: None,
         reasoning_effort: None,
+        image_limit: None,
     }
 }
 
@@ -137,7 +138,7 @@ async fn run(brain: &dyn Brain, inputs: Vec<BrainInput>) -> Vec<BrainEvent> {
 }
 
 #[tokio::test]
-async fn deepseek_fast_uses_low_detail_and_replays_only_fast_messages() {
+async fn deepseek_fast_uses_auto_detail_and_replays_only_fast_messages() {
     let listener = bind().await;
     let brain = brain::build(&profile(&listener, "deepseek-chat"), Some("test-key")).unwrap();
     let server = tokio::spawn(async move {
@@ -152,14 +153,14 @@ async fn deepseek_fast_uses_low_detail_and_replays_only_fast_messages() {
         assert!(!body["tools"].as_array().unwrap().is_empty());
         let content = &body["messages"][0]["content"];
         assert_eq!(content[0]["text"], "Where?");
-        assert_eq!(content[1]["image_url"]["detail"], "low");
+        assert_eq!(content[1]["image_url"]["detail"], "auto");
         let data = content[1]["image_url"]["url"]
             .as_str()
             .unwrap()
             .strip_prefix("data:image/jpeg;base64,")
             .unwrap();
         let image = image::load_from_memory(&STANDARD.decode(data).unwrap()).unwrap();
-        assert_eq!((image.width(), image.height()), (512, 256));
+        assert_eq!((image.width(), image.height()), (1024, 512));
         first
             .chat(&[json!({"content":"Up"}), json!({"content":" ↑"})], "stop")
             .await;
@@ -408,6 +409,33 @@ async fn openai_and_cerebras_stream_before_the_response_finishes() {
 }
 
 #[tokio::test]
+async fn profile_image_limit_overrides_the_default_screenshot_size() {
+    let listener = bind().await;
+    let mut p = profile(&listener, "openai-compat");
+    p.image_limit = Some(256);
+    let model = brain::build(&p, None).unwrap();
+    let server = tokio::spawn(async move {
+        let request = Request::read(&listener).await;
+        let body = request.json();
+        let image = &body["messages"][0]["content"][1]["image_url"];
+        let jpeg = image["url"]
+            .as_str()
+            .unwrap()
+            .strip_prefix("data:image/jpeg;base64,")
+            .unwrap();
+        let decoded = image::load_from_memory(&STANDARD.decode(jpeg).unwrap()).unwrap();
+        assert_eq!((decoded.width(), decoded.height()), (256, 128));
+        request.chat(&[json!({"content":"ok"})], "stop").await;
+    });
+    run(
+        &*model,
+        vec![frame(1, 1024, 512), BrainInput::Text("look".into())],
+    )
+    .await;
+    server.await.unwrap();
+}
+
+#[tokio::test]
 async fn openai_resizes_and_replaces_screens_including_post_tool_images() {
     let listener = bind().await;
     let model = brain::build(&profile(&listener, "openai-compat"), None).unwrap();
@@ -422,7 +450,7 @@ async fn openai_resizes_and_replaces_screens_including_post_tool_images() {
             .strip_prefix("data:image/jpeg;base64,")
             .unwrap();
         let decoded = image::load_from_memory(&STANDARD.decode(jpeg).unwrap()).unwrap();
-        assert_eq!((decoded.width(), decoded.height()), (1024, 512));
+        assert_eq!((decoded.width(), decoded.height()), (1568, 784));
         first
             .chat(&[chat_tool("inspect", "inspect", "{}")], "tool_calls")
             .await;
@@ -985,6 +1013,7 @@ async fn gemini_live_reports_dns_failure_without_private_details() {
         endpoint: Some("wss://nonexistent.invalid.".into()),
         thinking: None,
         reasoning_effort: None,
+        image_limit: None,
     };
     let live = brain::build(&profile, Some("live-test")).unwrap();
     let ctx = Ctx {
@@ -1337,7 +1366,7 @@ async fn deepseek_advances_scene_only_with_accepted_screens_and_sees_tool_result
         let message = &follow.json()["messages"][4];
         assert_eq!(message["role"], "tool");
         assert_eq!(message["tool_call_id"], "retry");
-        assert_eq!(message["content"][1]["image_url"]["detail"], "low");
+        assert_eq!(message["content"][1]["image_url"]["detail"], "auto");
         follow.chat(&[json!({"tool_calls":[{"index":0,"id":"finish","function":{"name":"stop","arguments":"{}"}}]})],"tool_calls").await;
     });
     run(
@@ -2830,6 +2859,71 @@ async fn live_sends_immediately_eligible_screenshot_before_eof() {
     let events = run(&*live, vec![BrainInput::Audio(vec![55]), frame(11, 16, 8)]).await;
     assert_eq!(events, [BrainEvent::Finished]);
     server.await.unwrap();
+}
+
+#[tokio::test]
+async fn live_respects_default_and_profile_image_limits() {
+    for (configured, frame_size, expected) in [
+        (None, (2048, 1024), (1568, 784)),
+        (Some(320), (1024, 512), (320, 160)),
+    ] {
+        let listener = bind().await;
+        let mut p = live_profile(&listener);
+        p.image_limit = configured;
+        let live = brain::build(&p, Some("live-test")).unwrap();
+        let server = tokio::spawn(async move {
+            let mut ws = live_server(&listener, true).await;
+            assert!(receive(&mut ws).await["realtimeInput"]["audio"].is_object());
+            let video = receive(&mut ws).await;
+            let data = STANDARD
+                .decode(video["realtimeInput"]["video"]["data"].as_str().unwrap())
+                .unwrap();
+            let image = image::load_from_memory(&data).unwrap();
+            assert_eq!((image.width(), image.height()), expected);
+            assert_eq!(
+                receive(&mut ws).await["realtimeInput"]["audioStreamEnd"],
+                true
+            );
+            send(&mut ws, json!({"serverContent":{"turnComplete":true}})).await;
+        });
+        let events = run(
+            &*live,
+            vec![
+                BrainInput::Audio(vec![55]),
+                frame(11, frame_size.0, frame_size.1),
+            ],
+        )
+        .await;
+        assert_eq!(events, [BrainEvent::Finished]);
+        server.await.unwrap();
+    }
+}
+
+#[test]
+fn direct_brain_build_rejects_invalid_image_limits() {
+    for (adapter, endpoint) in [
+        ("openai-compat", "http://127.0.0.1:1/v1"),
+        ("openai-responses", "http://127.0.0.1:1/v1"),
+        ("gemini-live", "ws://127.0.0.1:1/ws"),
+    ] {
+        for limit in [0, 4097] {
+            let p = ProfileConfig {
+                adapter: adapter.into(),
+                model: None,
+                endpoint: Some(endpoint.into()),
+                api_key_env: None,
+                thinking: None,
+                reasoning_effort: None,
+                image_limit: Some(limit),
+            };
+            let error = brain::build(&p, Some("key")).err().unwrap();
+            assert!(matches!(error, ModelError::Config(_)), "{adapter}: {error}");
+            assert!(
+                error.to_string().contains("image_limit"),
+                "{adapter}: {error}"
+            );
+        }
+    }
 }
 
 #[tokio::test]

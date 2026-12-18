@@ -31,20 +31,6 @@ enum Protocol {
 }
 
 impl Protocol {
-    fn image_limit(&self) -> u32 {
-        match self {
-            Self::DeepSeek(_) => 512,
-            Self::OpenAI { .. } | Self::Anthropic | Self::Ollama => 1024,
-        }
-    }
-
-    fn image_detail(&self) -> &'static str {
-        match self {
-            Self::DeepSeek(_) => "low",
-            _ => "auto",
-        }
-    }
-
     fn attach_image(&self, turn: &mut Vec<Value>, data: String) -> Result<(), ModelError> {
         let last = turn.last_mut().ok_or_else(invalid_response)?;
         let part = match self {
@@ -56,7 +42,7 @@ impl Protocol {
                 "type":"base64","media_type":"image/jpeg","data":data
             }}),
             Self::DeepSeek(_) | Self::OpenAI { .. } => json!({"type":"image_url","image_url":{
-                "url":format!("data:image/jpeg;base64,{data}"),"detail":self.image_detail()
+                "url":format!("data:image/jpeg;base64,{data}"),"detail":"auto"
             }}),
         };
         // Chat Completions only permits text on tools, while DeepSeek
@@ -115,6 +101,7 @@ pub(super) struct Chat {
     protocol: Protocol,
     transport: Transport,
     model: String,
+    image_limit: u32,
     transcripts: Arc<TranscriptStore>,
 }
 
@@ -280,6 +267,7 @@ impl Chat {
         } else {
             "authorization"
         };
+        let image_limit = media::resolve_image_limit(profile.image_limit)?;
         let transport = Transport::new(profile.endpoint_url()?, api_key, header)?;
         if transport.websocket() {
             return Err(ModelError::Config(
@@ -291,6 +279,7 @@ impl Chat {
             protocol,
             transport,
             model: profile.model.as_deref().unwrap_or(model).to_owned(),
+            image_limit,
             transcripts: Arc::default(),
         })
     }
@@ -520,7 +509,7 @@ impl Brain for Chat {
                 if let Some((o, revision)) = screen.take() {
                     scene.observation_id = Some(o.observation_id);
                     scene.revision = revision;
-                    let image = media::jpeg(o.frame, client.protocol.image_limit()).await?;
+                    let image = media::jpeg(o.frame, client.image_limit).await?;
                     client.protocol.attach_image(&mut turn, image)?;
                 }
                 client

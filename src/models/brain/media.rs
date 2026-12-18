@@ -6,6 +6,22 @@ use serde_json::{Value, json};
 
 use crate::{control::ResultMsg, models::ModelError};
 
+/// Default longest-edge limit for screenshots sent to vision models.
+pub const DEFAULT_IMAGE_LIMIT: u32 = 1568;
+/// Upper bound accepted for a profile's explicit `image_limit`.
+pub const MAX_IMAGE_LIMIT: u32 = 4096;
+
+/// Validate a profile's optional screenshot limit and resolve the default.
+pub fn resolve_image_limit(configured: Option<u32>) -> Result<u32, ModelError> {
+    match configured {
+        Some(limit) if (1..=MAX_IMAGE_LIMIT).contains(&limit) => Ok(limit),
+        Some(_) => Err(ModelError::Config(format!(
+            "image_limit must be between 1 and {MAX_IMAGE_LIMIT} pixels"
+        ))),
+        None => Ok(DEFAULT_IMAGE_LIMIT),
+    }
+}
+
 /// Encode off the async executor, preserving aspect ratio without upscaling.
 pub async fn jpeg(frame: Arc<RgbaImage>, limit: u32) -> Result<String, ModelError> {
     tokio::task::spawn_blocking(move || {

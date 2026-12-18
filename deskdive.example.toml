@@ -26,6 +26,8 @@ adapter = "deepseek-chat"
 model = "deepseek-chat"
 thinking = false
 api_key_env = "DEEPSEEK_API_KEY"
+# Optional longest-edge screenshot size in pixels (default 1568).
+# image_limit = 1568
 
 # Select "reason" for tasks that need multi-step reasoning.
 [profiles.reason]
@@ -60,6 +62,7 @@ model = "omlab/VLX-Decide-1.0-2B"
 endpoint = "http://127.0.0.1:8000/v1/systemone"
 
 # Replace the example URL with your gateway before selecting "router".
+# Aggregate sends full-resolution frames unless image_limit is set.
 [profiles.router]
 adapter = "aggregate"
 endpoint = "https://router.example.com/v1"

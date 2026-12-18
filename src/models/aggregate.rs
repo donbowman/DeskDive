@@ -28,6 +28,7 @@ use crate::{control::Envelope, desktop::Observation};
 struct Gateway {
     transport: Transport,
     model: Option<String>,
+    image_limit: u32,
 }
 
 /// All four trait objects share one authenticated client.
@@ -39,9 +40,14 @@ pub fn build(profile: &ProfileConfig, api_key: Option<&str>) -> Result<ModelBund
     let key = api_key
         .filter(|k| !k.trim().is_empty())
         .ok_or_else(|| ModelError::Config("The aggregate profile needs an API key".into()))?;
+    let image_limit = match profile.image_limit {
+        Some(_) => super::brain::media::resolve_image_limit(profile.image_limit)?,
+        None => u32::MAX,
+    };
     let gateway = Arc::new(Gateway {
         transport: Transport::new(endpoint, Some(key), "authorization")?,
         model: profile.model.clone(),
+        image_limit,
     });
     Ok(ModelBundle {
         speech: gateway.clone(),
@@ -123,8 +129,8 @@ fn read<T: DeserializeOwned>(value: Value) -> Result<T, ModelError> {
     serde_json::from_value(value).map_err(|_| invalid_response())
 }
 
-async fn observation(o: Observation) -> Result<Value, ModelError> {
-    let image = jpeg(o.frame, u32::MAX).await?;
+async fn observation(o: Observation, image_limit: u32) -> Result<Value, ModelError> {
+    let image = jpeg(o.frame, image_limit).await?;
     Ok(json!({
         "observation_id":o.observation_id, "bounds":o.bounds, "monitors":o.monitors,
         "active_window":o.active_window, "pointer":o.pointer, "jpeg":image
@@ -149,12 +155,13 @@ impl Speech for Gateway {
 
 impl Brain for Gateway {
     fn open(&self, ctx: Ctx, input: Input<BrainInput>) -> Output<BrainEvent> {
-        let inputs = input.then(|input| async move {
+        let image_limit = self.image_limit;
+        let inputs = input.then(move |input| async move {
             Ok(match input {
                 BrainInput::Text(text) => json!({"type":"text","text":text}),
                 BrainInput::Audio(pcm) => json!({"type":"audio","pcm":pcm}),
                 BrainInput::Observation {observation:o, scene_revision} => json!({
-                    "type":"observation","observation":observation(o).await?,"scene_revision":scene_revision
+                    "type":"observation","observation":observation(o, image_limit).await?,"scene_revision":scene_revision
                 }),
                 BrainInput::ToolResult{command_id,result} => json!({
                     "type":"tool_result","command_id":command_id,"result":tool_result(result)
@@ -192,12 +199,16 @@ impl Motor for Gateway {
         goal: MotorGoal,
         observations: Input<Observation>,
     ) -> Output<MotorEvent> {
-        let inputs = observations
-            .then(move |o| {
-                let goal = goal.clone();
-                async move { Ok(json!({"goal":goal,"observation":observation(o).await?})) }
-            })
-            .boxed();
+        let image_limit = self.image_limit;
+        let inputs =
+            observations
+                .then(move |o| {
+                    let goal = goal.clone();
+                    async move {
+                        Ok(json!({"goal":goal,"observation":observation(o, image_limit).await?}))
+                    }
+                })
+                .boxed();
         self.exchange(ctx, "/motor", inputs, |_, mut value| {
             let event = match value["type"].as_str() {
                 Some("target") => MotorEvent::Target {
@@ -241,10 +252,11 @@ impl Motor for Gateway {
 
 impl Verify for Gateway {
     fn assess(&self, ctx: Ctx, check: Check) -> BoxFuture<'static, Result<Verdict, ModelError>> {
+        let image_limit = self.image_limit;
         let inputs = stream::once(async move {
             let mut input = json!({
-                "before": observation(check.before).await?,
-                "after": observation(check.after).await?,
+                "before": observation(check.before, image_limit).await?,
+                "after": observation(check.after, image_limit).await?,
                 "expected_effect": check.expected_effect,
                 "stop_condition": check.stop_condition
             });
@@ -268,6 +280,7 @@ impl Verify for Gateway {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use base64::{Engine as _, engine::general_purpose::STANDARD};
 
     #[test]
     fn gateway_requires_an_endpoint_and_an_external_credential() {
@@ -282,5 +295,50 @@ mod tests {
             .err()
             .unwrap();
         assert!(!format!("{error:?}").contains("private-value"));
+    }
+
+    #[test]
+    fn gateway_validates_explicit_image_limit() {
+        let mut profile: ProfileConfig = toml::from_str("adapter='aggregate'").unwrap();
+        profile.endpoint = Some("https://gateway.example.test/v1".into());
+        profile.image_limit = Some(0);
+        assert!(matches!(
+            build(&profile, Some("test")),
+            Err(ModelError::Config(_))
+        ));
+        profile.image_limit = Some(4097);
+        assert!(matches!(
+            build(&profile, Some("test")),
+            Err(ModelError::Config(_))
+        ));
+        profile.image_limit = Some(512);
+        assert!(build(&profile, Some("test")).is_ok());
+    }
+
+    #[tokio::test]
+    async fn gateway_observation_applies_explicit_limit_and_defaults_to_full_resolution() {
+        let frame = Arc::new(image::RgbaImage::new(1024, 512));
+        let obs = |id| Observation {
+            observation_id: id,
+            captured_at: tokio::time::Instant::now(),
+            bounds: crate::desktop::Rect {
+                x: 0,
+                y: 0,
+                width: 1024,
+                height: 512,
+            },
+            frame: frame.clone(),
+            monitors: vec![],
+            active_window: None,
+            pointer: None,
+        };
+        let limited = observation(obs(1), 256).await.unwrap();
+        let bytes = STANDARD.decode(limited["jpeg"].as_str().unwrap()).unwrap();
+        let image = image::load_from_memory(&bytes).unwrap();
+        assert_eq!((image.width(), image.height()), (256, 128));
+        let full = observation(obs(2), u32::MAX).await.unwrap();
+        let bytes = STANDARD.decode(full["jpeg"].as_str().unwrap()).unwrap();
+        let image = image::load_from_memory(&bytes).unwrap();
+        assert_eq!((image.width(), image.height()), (1024, 512));
     }
 }

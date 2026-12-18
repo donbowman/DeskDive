@@ -50,6 +50,7 @@ async fn adapter() -> (TcpListener, Arc<dyn Brain>) {
         endpoint: Some(format!("ws://{}", listener.local_addr().unwrap())),
         thinking: None,
         reasoning_effort: None,
+        image_limit: None,
     };
     let brain = brain::build(&profile, Some("fixture")).unwrap();
 
@@ -494,6 +495,7 @@ async fn duplex() -> (Arc<support::Harness>, ControlHandle, Socket) {
         endpoint: None,
         thinking: None,
         reasoning_effort: None,
+        image_limit: None,
     };
     let control = start_control(
         support::config(),
@@ -763,6 +765,7 @@ async fn aggregate_cancellation_is_not_a_live_interruption_even_with_the_same_re
             endpoint: Some(format!("ws://{}", listener.local_addr().unwrap())),
             thinking: None,
             reasoning_effort: None,
+            image_limit: None,
         },
         Some("fixture"),
     )

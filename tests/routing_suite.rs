@@ -655,6 +655,30 @@ async fn gateway_ws_half_close_drains_every_brain_turn_until_end() {
 }
 
 #[test]
+fn image_limit_must_be_a_positive_bounded_pixel_count() {
+    for limit in [1, 4096] {
+        let source = CONFIG.replace(
+            "adapter = \"deepseek-chat\"",
+            &format!("adapter = \"deepseek-chat\"\nimage_limit = {limit}"),
+        );
+        let config = RoutingConfig::from_toml_str(&source).unwrap();
+        assert_eq!(config.profiles["fast"].image_limit, Some(limit));
+    }
+    for limit in [0, 4097] {
+        let source = CONFIG.replace(
+            "adapter = \"deepseek-chat\"",
+            &format!("adapter = \"deepseek-chat\"\nimage_limit = {limit}"),
+        );
+        let error = RoutingConfig::from_toml_str(&source).unwrap_err();
+        assert!(matches!(error, ModelError::Config(_)), "{limit}: {error}");
+        assert!(
+            error.to_string().contains("image_limit"),
+            "{limit}: {error}"
+        );
+    }
+}
+
+#[test]
 fn invalid_config_reports_the_actual_line_without_echoing_the_value() {
     let config = "[routing]\nspeech='disabled'\nbrain='fast'\nmotor='direct'\nverify='os'\n[profiles.fast]\nadapter='deepseek-chat'\napi_key='hidden'\n";
     let error = RoutingConfig::from_toml_str(config).unwrap_err();
