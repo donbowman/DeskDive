@@ -15,12 +15,13 @@ mod instant;
 mod motion;
 mod native;
 mod owner;
+pub(crate) mod screenshot;
 mod work;
 
 use crate::audio::{AudioBackend, AudioError};
 use crate::desktop::{
-    CaptureRequest, DesktopBackend, DesktopError, MouseButton, NormPoint, Observation, Receipt,
-    Rect,
+    CaptureRequest, DesktopBackend, DesktopError, MouseButton, NormPoint, NormRect, Observation,
+    Receipt, Rect,
 };
 use crate::models::{ModelBundle, ModelError, Target, Verdict};
 use crate::overlay::{Overlay, OverlayError, OverlayShape};
@@ -109,6 +110,10 @@ pub enum Action {
         text: String,
     },
     Clear,
+    SaveScreenshot {
+        filename: Option<String>,
+        region: Option<NormRect>,
+    },
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -127,6 +132,7 @@ pub enum ResultMsg {
     Executed {
         receipt: Receipt,
         timings: Timings,
+        message: Option<String>,
     },
     Verified(Evidence),
     Failed(Reason),
@@ -189,6 +195,9 @@ pub struct ControlConfig {
     pub review_timeout: Duration,
     pub model_timeout: Duration,
     pub capture: CaptureRequest,
+    /// Directory the model may save screenshots into. None resolves the
+    /// user's XDG download directory at save time.
+    pub screenshot_dir: Option<std::path::PathBuf>,
 }
 
 impl Default for ControlConfig {
@@ -199,6 +208,7 @@ impl Default for ControlConfig {
             review_timeout: Duration::from_secs(10),
             model_timeout: Duration::from_secs(60),
             capture: CaptureRequest::default(),
+            screenshot_dir: None,
         }
     }
 }

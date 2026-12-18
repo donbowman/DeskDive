@@ -7,8 +7,8 @@ use serde_json::{Value, json};
 
 use super::{BrainEvent, Ctx, ModelError};
 use crate::{
-    control::{Action, Envelope, Update},
-    desktop::{MouseButton, NormPoint, Rect},
+    control::{Action, Envelope, Update, screenshot},
+    desktop::{MouseButton, NormPoint, NormRect, Rect},
     models::Target,
     overlay::OverlayShape,
 };
@@ -25,7 +25,7 @@ impl FinishOnSuccess {
     fn for_tool(name: &str) -> Self {
         match name {
             "annotate" | "circle" | "box" | "arrow" | "label" | "clear" | "key" | "text"
-            | "move" => Self::OnExecuted,
+            | "move" | "save_screenshot" => Self::OnExecuted,
             "click" | "drag" | "scroll" => Self::OnConfirmed,
             _ => Self::Never,
         }
@@ -65,6 +65,12 @@ pub(super) fn declarations(motor: super::MotorMode) -> Vec<Value> {
             "properties":{"query":string,"point":point}
         })
     };
+    let norm_rect = json!({
+        "type":"object",
+        "description":"Optional screen rectangle as fractions of the captured screen from top left (0,0) to bottom right (1,1), never pixels.",
+        "properties":{"x":coordinate,"y":coordinate,"width":coordinate,"height":coordinate},
+        "required":["x","y","width","height"]
+    });
     let signed = json!({"type":"integer","minimum":i32::MIN,"maximum":i32::MAX});
     let size = json!({"type":"integer","minimum":1,"maximum":u32::MAX});
     let rect = json!({
@@ -133,6 +139,15 @@ pub(super) fn declarations(motor: super::MotorMode) -> Vec<Value> {
             "stop",
             "Shut down and exit the DeskDive assistant session immediately. Never call stop to complete a normal user request; finish by responding to the user with no tool calls instead.",
             json!({}),
+            &[],
+        ),
+        function(
+            "save_screenshot",
+            "Save a PNG screenshot into the user-selected screenshots directory. Omit region for the full screen, or provide a region in [0,1] to crop to a specific area. Provide a simple filename (no path components) or omit it for a timestamped name. The saved path is returned in the result.",
+            json!({
+                "filename":string,
+                "region":norm_rect
+            }),
             &[],
         ),
         function(
@@ -320,6 +335,21 @@ fn rect(value: &Value, field: &str) -> Result<Rect, ModelError> {
     })
 }
 
+fn norm_rect(value: &Value, field: &str) -> Result<NormRect, ModelError> {
+    let number = |key: &str| {
+        value[key]
+            .as_f64()
+            .filter(|value| value.is_finite())
+            .ok_or_else(|| invalid(format!("{field}.{key} must be a finite number in [0,1]")))
+    };
+    Ok(NormRect {
+        x: number("x")?,
+        y: number("y")?,
+        width: number("width")?,
+        height: number("height")?,
+    })
+}
+
 fn overlay_shape(value: &Value, index: usize) -> Result<OverlayShape, ModelError> {
     let prefix = format!("shapes[{index}]");
     let Some(entries) = value.as_object().filter(|entries| entries.len() == 1) else {
@@ -429,6 +459,18 @@ fn parse(name: &str, args: &Value) -> Result<Update, ModelError> {
             });
         }
         "text" => Action::Text(string("text")?),
+        "save_screenshot" => {
+            let filename = match args.get("filename") {
+                None | Some(Value::Null) => None,
+                Some(Value::String(value)) => Some(value.clone()),
+                Some(_) => return Err(invalid("filename must be a string")),
+            };
+            let region = match args.get("region") {
+                None | Some(Value::Null) => None,
+                Some(value) => Some(norm_rect(value, "region")?),
+            };
+            Action::SaveScreenshot { filename, region }
+        }
         "wait" => Action::Wait(Duration::from_millis(integer(
             &args["ms"],
             "ms must be a nonnegative integer in milliseconds",
@@ -632,6 +674,18 @@ pub fn validated(update: Update) -> Result<Update, ModelError> {
             check_point("to", *to)?;
         }
         Action::Label { at, .. } => check_point("at", *at)?,
+        Action::SaveScreenshot { filename, region } => {
+            if let Some(filename) = filename
+                && let Err(error) = screenshot::validate_filename(filename)
+            {
+                return Err(invalid(error));
+            }
+            if let Some(region) = region
+                && let Err(error) = screenshot::validate_region(*region)
+            {
+                return Err(invalid(error));
+            }
+        }
         Action::Inspect { target: None }
         | Action::Text(_)
         | Action::Wait(_)
@@ -676,6 +730,49 @@ impl Scene {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn save_screenshot_parses_region_and_gates_filename() {
+        let parsed = update(
+            "save_screenshot",
+            json!({
+                "filename": "guide.png",
+                "region": {"x": 0.1, "y": 0.2, "width": 0.5, "height": 0.6}
+            }),
+        )
+        .unwrap();
+        assert_eq!(
+            parsed,
+            Update::Ready(Action::SaveScreenshot {
+                filename: Some("guide.png".into()),
+                region: Some(NormRect {
+                    x: 0.1,
+                    y: 0.2,
+                    width: 0.5,
+                    height: 0.6,
+                }),
+            })
+        );
+        assert_eq!(
+            update("save_screenshot", json!({})).unwrap(),
+            Update::Ready(Action::SaveScreenshot {
+                filename: None,
+                region: None,
+            })
+        );
+        for bad in [
+            json!({"filename": "../outside.png"}),
+            json!({"filename": "dir/shot.png"}),
+            json!({"filename": "C:escape.png"}),
+            json!({"filename": " guide.png "}),
+            json!({"filename": "   "}),
+            json!({"region": {"x": 0.8, "y": 0.0, "width": 0.5, "height": 0.2}}),
+            json!({"region": {"x": 0.0, "y": 0.0, "width": 0.0, "height": 0.2}}),
+            json!({"region": {"x": 0.0, "y": 0.0, "width": 0.5, "height": 0.5}, "filename": 3}),
+        ] {
+            assert!(update("save_screenshot", bad.clone()).is_err(), "{bad}");
+        }
+    }
 
     #[test]
     fn scene_delta_allows_clear_and_checks_every_shape() {

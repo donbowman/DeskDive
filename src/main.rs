@@ -48,6 +48,10 @@ struct Cli {
     #[arg(long, global = true, value_name = "FACTOR", value_parser = hud_scale)]
     hud_scale: Option<f32>,
 
+    /// Directory where the model may save screenshots (default: XDG_DOWNLOAD_DIR).
+    #[arg(long, global = true, value_name = "DIR")]
+    screenshot_dir: Option<PathBuf>,
+
     /// Display server to use. Normally detected automatically.
     #[cfg(target_os = "linux")]
     #[arg(long, global = true, value_name = "wayland|x11")]
@@ -181,6 +185,7 @@ async fn session(
     headless: bool,
     sound: bool,
     hud: overlay::HudOptions,
+    screenshot_dir: Option<PathBuf>,
 ) -> Result<ControlHandle, Error> {
     let overlay: Arc<dyn Overlay> = if headless {
         Arc::new(overlay::NoopOverlay)
@@ -193,7 +198,11 @@ async fn session(
         } else {
             None
         };
-    Ok(control::start_control(Default::default(), desktop, overlay, audio, models).await?)
+    let config = control::ControlConfig {
+        screenshot_dir,
+        ..Default::default()
+    };
+    Ok(control::start_control(config, desktop, overlay, audio, models).await?)
 }
 
 /// Whether a question may be put to the user. `deskdive mcp` never asks, even
@@ -398,6 +407,7 @@ async fn execute(cli: Cli) -> Result<(), Error> {
     #[cfg(not(target_os = "linux"))]
     let desktop = desktop::platform_desktop()?;
     let hud = cli.hud_options();
+    let screenshot_dir = cli.screenshot_dir.clone();
     match cli.command {
         Command::Run {
             prompt,
@@ -409,14 +419,32 @@ async fn execute(cli: Cli) -> Result<(), Error> {
                     "No brain selected. Set DEEPSEEK_API_KEY or GEMINI_API_KEY, or choose a profile with --config."
                 );
             }
-            let control = session(desktop, models, headless, !text_only, hud).await?;
+            let control = session(
+                desktop,
+                models,
+                headless,
+                !text_only,
+                hud,
+                screenshot_dir.clone(),
+            )
+            .await?;
             let result = interactive::run(&control, prompt).await;
             control.stop().await?;
             result?;
         }
         Command::Bench { output, gui, json } => {
             let control = if gui {
-                Some(session(desktop.clone(), models.clone(), false, false, hud).await?)
+                Some(
+                    session(
+                        desktop.clone(),
+                        models.clone(),
+                        false,
+                        false,
+                        hud,
+                        screenshot_dir.clone(),
+                    )
+                    .await?,
+                )
             } else {
                 None
             };
@@ -436,7 +464,15 @@ async fn execute(cli: Cli) -> Result<(), Error> {
         }
         Command::Mcp { headless, .. } => {
             let headless = headless || !desktop.capabilities().capture;
-            let control = session(desktop, models, headless, false, hud).await?;
+            let control = session(
+                desktop,
+                models,
+                headless,
+                false,
+                hud,
+                screenshot_dir.clone(),
+            )
+            .await?;
             tracing::info!("MCP ready on standard I/O");
             let result = mcp::serve_stdio(control.clone()).await;
             control.stop().await?;
@@ -497,6 +533,9 @@ fn dispatch(cli: Cli) -> Result<(), Error> {
                 PathBuf::from("--hud-scale"),
                 PathBuf::from(scale.to_string()),
             ]);
+        }
+        if let Some(dir) = cli.screenshot_dir.clone() {
+            command.extend([PathBuf::from("--screenshot-dir"), std::path::absolute(dir)?]);
         }
         let config = serde_json::json!({"mcp":{"servers":{"deskdive":{
             "type":"local", "command":serde_json::to_value(command)?

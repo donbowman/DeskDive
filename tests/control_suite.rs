@@ -11,7 +11,8 @@ use deskdive::{
     control::*,
     desktop::{
         Capabilities, CaptureRequest, DesktopBackend, DesktopError, InputEvent, InputKind,
-        InputSource, MouseButton, NormPoint, Observation, PointerState, Primitive, Receipt,
+        InputSource, MouseButton, NormPoint, NormRect, Observation, PointerState, Primitive,
+        Receipt,
     },
     models::{
         BrainEvent, BrainInput, Ctx, Input, ModelBundle, ModelCapabilities, ModelError, MotorEvent,
@@ -4508,4 +4509,154 @@ async fn windows_browser_classes_require_a_browser_title_for_local_shortcuts() {
             );
         }
     }
+}
+
+#[tokio::test]
+async fn save_screenshot_writes_cropped_png_inside_configured_directory() {
+    let dir = tempfile::tempdir().unwrap();
+    let io = Arc::new(Harness::default());
+    let mut cfg = support::config();
+    cfg.screenshot_dir = Some(dir.path().to_path_buf());
+    let control = io.start_with_config(cfg).await;
+    let status = control.status().await.unwrap();
+    let update = Update::Ready(Action::SaveScreenshot {
+        filename: Some("guide.png".into()),
+        region: Some(NormRect {
+            x: 0.25,
+            y: 0.25,
+            width: 0.5,
+            height: 0.5,
+        }),
+    });
+    let result = control.submit(envelope(&status), update).await.unwrap();
+    let ResultMsg::Executed {
+        message: Some(message),
+        ..
+    } = &result
+    else {
+        panic!("expected saved screenshot result, got {result:?}");
+    };
+    assert!(message.contains("guide.png"), "{message}");
+    let path = dir.path().join("guide.png");
+    let image = image::open(&path).unwrap().into_rgba8();
+    assert_eq!(image.dimensions(), (32, 24));
+    assert_eq!(
+        io.trace
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|entry| **entry == "observe")
+            .count(),
+        1,
+        "one capture per save"
+    );
+
+    let status = control.status().await.unwrap();
+    let saved = control
+        .submit(
+            envelope(&status),
+            Update::Ready(Action::SaveScreenshot {
+                filename: None,
+                region: None,
+            }),
+        )
+        .await
+        .unwrap();
+    let ResultMsg::Executed {
+        message: Some(message),
+        ..
+    } = saved
+    else {
+        panic!("expected generated screenshot result");
+    };
+    let generated = message.strip_prefix("Saved screenshot to ").unwrap();
+    assert!(std::path::Path::new(generated).starts_with(dir.path().canonicalize().unwrap()));
+    assert!(std::path::Path::new(generated).exists());
+    assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 2);
+
+    let status = control.status().await.unwrap();
+    let before = io
+        .trace
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|e| **e == "observe")
+        .count();
+    let bad = control
+        .submit(
+            envelope(&status),
+            Update::Ready(Action::SaveScreenshot {
+                filename: Some("../escape.png".into()),
+                region: None,
+            }),
+        )
+        .await;
+    assert!(matches!(bad, Err(ControlError::InvalidRequest(_))));
+    assert!(!dir.path().parent().unwrap().join("escape.png").exists());
+    assert_eq!(
+        io.trace
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|e| **e == "observe")
+            .count(),
+        before,
+        "invalid filename must fail before capture"
+    );
+    let bad_region = control
+        .submit(
+            envelope(&status),
+            Update::Ready(Action::SaveScreenshot {
+                filename: Some("bad.png".into()),
+                region: Some(NormRect {
+                    x: 0.8,
+                    y: 0.0,
+                    width: 0.5,
+                    height: 0.2,
+                }),
+            }),
+        )
+        .await;
+    assert!(matches!(bad_region, Err(ControlError::InvalidRequest(_))));
+    assert_eq!(
+        io.trace
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|e| **e == "observe")
+            .count(),
+        before,
+        "invalid region must fail before capture"
+    );
+}
+
+#[tokio::test]
+async fn save_screenshot_works_on_capture_only_desktop() {
+    let dir = tempfile::tempdir().unwrap();
+    let io = Arc::new(Harness::default());
+    io.capture_only.store(true, Ordering::Relaxed);
+    let mut cfg = support::config();
+    cfg.screenshot_dir = Some(dir.path().to_path_buf());
+    let control = io.start_with_config(cfg).await;
+    let status = control.status().await.unwrap();
+    let result = control
+        .submit(
+            envelope(&status),
+            Update::Ready(Action::SaveScreenshot {
+                filename: Some("capture-only.png".into()),
+                region: None,
+            }),
+        )
+        .await
+        .unwrap();
+    assert!(matches!(
+        result,
+        ResultMsg::Executed {
+            message: Some(_),
+            ..
+        }
+    ));
+    let loaded = image::open(dir.path().join("capture-only.png")).unwrap();
+    assert_eq!(loaded.width(), 64);
+    assert_eq!(loaded.height(), 48);
 }

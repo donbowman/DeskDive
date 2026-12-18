@@ -168,6 +168,15 @@ pub struct NormPoint {
     pub y: f64,
 }
 
+/// Normalized rectangle in fractional screen coordinates [0, 1].
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub struct NormRect {
+    pub x: f64,
+    pub y: f64,
+    pub width: f64,
+    pub height: f64,
+}
+
 /// A sampled pointer position, held buttons and wheel delta since the last sample.
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 pub struct PointerState {
