@@ -4,7 +4,7 @@ use deskdive::{
         legacy::to_routing_config,
         migrate::{apply_migration, preview_legacy_toml},
     },
-    models::{ProfileConfig, RoutingConfig},
+    models::{Catalog, ProfileConfig, RoutePlan, RoutingConfig},
 };
 use std::{fs, process::Command, time::Duration};
 use tokio::{
@@ -601,6 +601,77 @@ async fn public_probes_recognize_post_only_routes_and_healthz_without_inference(
         .unwrap();
         result.unwrap();
     }
+}
+
+#[test]
+fn provider_vision_max_edge_is_bounded() {
+    let config = |edge: u32| {
+        format!(
+            r#"version = 1
+[providers.p]
+kind = "openai-compat"
+model = "fixture"
+endpoint = "http://localhost:9000/v1"
+vision_max_edge = {edge}
+[routing]
+speech = "disabled"
+brain = "p"
+decide = "local"
+motor = "direct"
+verify = "os"
+"#
+        )
+    };
+    for edge in [1, 1568, 4096] {
+        let app = AppConfig::from_toml_str(&config(edge)).unwrap();
+        assert_eq!(app.providers["p"].vision_max_edge, Some(edge));
+    }
+    for edge in [0, 4097] {
+        let error = AppConfig::from_toml_str(&config(edge)).unwrap_err();
+        assert!(error.to_string().contains("vision"), "{edge}: {error}");
+    }
+}
+
+#[test]
+fn provider_vision_detail_is_validated_by_config_and_route_plan() {
+    let config = |detail: &str| {
+        format!(
+            r#"version = 1
+[providers.p]
+kind = "openai-compat"
+model = "fixture"
+endpoint = "http://localhost:9000/v1"
+vision_detail = "{detail}"
+[routing]
+speech = "disabled"
+brain = "p"
+decide = "local"
+motor = "direct"
+verify = "os"
+"#
+        )
+    };
+    for detail in ["auto", "high", "low", "original"] {
+        let app = AppConfig::from_toml_str(&config(detail)).unwrap();
+        assert_eq!(app.providers["p"].vision_detail.as_deref(), Some(detail));
+    }
+    for detail in ["bogus", "", "AUTO"] {
+        let error = AppConfig::from_toml_str(&config(detail)).unwrap_err();
+        assert!(
+            error.to_string().contains("vision_detail"),
+            "{detail}: {error}"
+        );
+    }
+    let mut app = AppConfig::from_toml_str(&config("auto")).unwrap();
+    app.providers.get_mut("p").unwrap().vision_detail = Some("bogus".into());
+    let plan = RoutePlan::resolve(&app, &Catalog::builtin()).unwrap();
+    let temp = tempfile::tempdir().unwrap();
+    let store = EnvFileStore::new(temp.path().join("env"));
+    let error = match plan.bind(&app, &store, None) {
+        Ok(_) => panic!("invalid vision_detail passed route binding"),
+        Err(error) => error,
+    };
+    assert!(error.to_string().contains("vision_detail"), "{error}");
 }
 
 #[test]

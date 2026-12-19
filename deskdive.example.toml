@@ -11,6 +11,15 @@ endpoint = "https://api.deepseek.com"
 api_key_env = "DEEPSEEK_API_KEY"
 credential_name = "work"
 thinking = false
+# Optional longest-edge screenshot size in pixels when this provider is
+# used as the brain role or as a routed aggregate gateway (default 1568,
+# valid 1..=4096). Visual verify, decide and motor paths are not governed
+# by this field. Lower it for cost or latency.
+# vision_max_edge = 1568
+# Optional image detail hint for HTTP brain providers that accept one:
+# "auto" (default), "high", "low" or "original". Gemini HTTP and realtime
+# brain streams currently ignore it.
+# vision_detail = "auto"
 
 [routing]
 speech = "disabled"
@@ -28,12 +37,14 @@ locale = "en"
 hud_scale = 1.0
 
 # --- Optional provider templates (uncomment and select in [routing]) ---
+# Aggregate gateways keep full-resolution frames unless vision_max_edge is set.
 
 # Gemini Live (voice + screen): set speech = "passthrough", brain = "live".
 # [providers.live]
 # kind = "gemini-live"
 # model = "gemini-4-live"
 # api_key_env = "GEMINI_API_KEY"
+# vision_max_edge = 1568
 
 # Qwen Omni Realtime (voice + screen): set speech = "passthrough", brain = "qwen".
 # [providers.qwen]

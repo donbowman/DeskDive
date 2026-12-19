@@ -777,7 +777,7 @@ async fn local_responses_streams_visible_text_and_commits_only_text_and_answer()
             input["content"][0],
             json!({"type":"input_text","text":"Where?"})
         );
-        assert_frame(&input["content"][1], (1024, 512));
+        assert_frame(&input["content"][1], (1568, 784));
 
         socket
             .write_all(
@@ -824,7 +824,7 @@ data: {"type":"response.completed"}
         );
         sse(socket, &[json!({"type":"response.completed"})]).await;
     });
-    let input = stream::iter([BrainInput::Text("Where?".into()), frame(4, 1024, 512)]).boxed();
+    let input = stream::iter([BrainInput::Text("Where?".into()), frame(4, 2048, 1024)]).boxed();
     let mut out = brain.open(context(), input);
     assert_eq!(
         out.try_next().await.unwrap(),

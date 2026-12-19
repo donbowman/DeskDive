@@ -389,6 +389,7 @@ pub fn build_models(config: &RoutingConfig) -> Result<ModelBundle, ModelError> {
                 &profile,
                 key.as_ref().map(|k| k.0.as_str()),
                 Billing::default(),
+                None,
             )?)
         } else {
             None
@@ -465,6 +466,7 @@ impl super::RoutePlan {
                 provider.api_key_env = Some(var.clone());
             }
             let vision = brain::Vision::from(&provider);
+            let aggregate_image_limit = provider.vision_max_edge.map(|_| vision.vision_max_edge);
             let mut profile = provider.profile();
             profile.adapter = match (route.protocol, route.engine) {
                 (WireProtocol::OpenAiChat, EnginePresetId::DeepSeek) => "deepseek-chat",
@@ -486,6 +488,7 @@ impl super::RoutePlan {
                             &profile,
                             key.as_ref().map(|s| s.0.as_str()),
                             billing.clone(),
+                            aggregate_image_limit,
                         )?)
                         .clone(),
                 })
@@ -653,14 +656,17 @@ fn assemble_bundle(
             .brain(motor_mode, blocks),
         Some(WireProtocol::OpenAiRealtime) => Arc::new(
             wire::realtime::OpenAiRealtime::client(&brain_profile, key, motor_mode, false)?
+                .with_vision(vision)
                 .routed(billing, blocks),
         ),
         Some(WireProtocol::DashScopeRealtime) => Arc::new(
             brain::qwen_omni_realtime::DashScopeRealtime::client(&brain_profile, key, motor_mode)?
+                .with_vision(vision)
                 .routed(billing, blocks),
         ),
         Some(WireProtocol::GeminiLive) => Arc::new(
             brain::gemini_live::Live::with_motor(&brain_profile, key, motor_mode)?
+                .with_vision(vision)
                 .routed(billing, blocks),
         ),
         Some(WireProtocol::GeminiHttp) => Arc::new(

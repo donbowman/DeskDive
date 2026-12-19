@@ -73,7 +73,7 @@ pub(crate) fn build_with_motor(
     build_with_vision(profile, api_key, motor, Vision::default())
 }
 
-pub use media::Vision;
+pub use media::{DEFAULT_VISION_MAX_EDGE, MAX_VISION_MAX_EDGE, Vision};
 
 pub(crate) fn gemini_http_operational() -> bool {
     gemini_http::OPERATIONAL
@@ -86,16 +86,17 @@ pub fn build_with_vision(
     motor: MotorMode,
     vision: Vision,
 ) -> Result<Arc<dyn Brain>, ModelError> {
+    let vision = vision.validate()?;
     if profile.adapter == "disabled" {
         return Ok(Arc::new(Disabled));
     }
     if profile.adapter == "qwen-omni-realtime" {
-        return qwen_omni_realtime::build(profile, api_key, motor);
+        return qwen_omni_realtime::build(profile, api_key, motor, vision);
     }
     if profile.adapter == "gemini-live" {
-        return Ok(Arc::new(gemini_live::Live::with_motor(
-            profile, api_key, motor,
-        )?));
+        return Ok(Arc::new(
+            gemini_live::Live::with_motor(profile, api_key, motor)?.with_vision(vision),
+        ));
     }
     if profile.adapter == "gemini-http" {
         return Ok(Arc::new(gemini_http::GeminiHttp::new(

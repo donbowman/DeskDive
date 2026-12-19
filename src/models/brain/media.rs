@@ -6,6 +6,11 @@ use serde_json::Value;
 
 use crate::{control::ResultMsg, models::ModelError};
 
+/// Default longest-edge limit for screenshots sent to vision models.
+pub const DEFAULT_VISION_MAX_EDGE: u32 = 1568;
+/// Upper bound accepted for an explicit `vision_max_edge`.
+pub const MAX_VISION_MAX_EDGE: u32 = 4096;
+
 #[derive(Clone, Debug)]
 pub struct Vision {
     pub vision_max_edge: u32,
@@ -15,7 +20,7 @@ pub struct Vision {
 impl Default for Vision {
     fn default() -> Self {
         Self {
-            vision_max_edge: 1024,
+            vision_max_edge: DEFAULT_VISION_MAX_EDGE,
             image_detail: "auto".into(),
         }
     }
@@ -35,16 +40,16 @@ impl From<&crate::config::ProviderConfig> for Vision {
 }
 
 impl Vision {
-    pub(in crate::models) fn validate(self) -> Result<Self, ModelError> {
-        if self.vision_max_edge == 0
+    pub fn validate(self) -> Result<Self, ModelError> {
+        if !(1..=MAX_VISION_MAX_EDGE).contains(&self.vision_max_edge)
             || !matches!(
                 self.image_detail.as_str(),
                 "auto" | "high" | "low" | "original"
             )
         {
-            return Err(ModelError::Config(
-                "Invalid brain viewport size or image detail".into(),
-            ));
+            return Err(ModelError::Config(format!(
+                "vision_max_edge must be between 1 and {MAX_VISION_MAX_EDGE} pixels; vision_detail must be auto, high, low or original"
+            )));
         }
         Ok(self)
     }

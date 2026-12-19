@@ -68,12 +68,13 @@ pub(super) struct Gateway {
     verify_roi: Option<Rect>,
     transport: Transport,
     model: Option<String>,
+    image_limit: Option<u32>,
     usage: UsageMeter,
 }
 
 /// All four trait objects share one authenticated client.
 pub fn build(profile: &ProfileConfig, api_key: Option<&str>) -> Result<ModelBundle, ModelError> {
-    let gateway = Gateway::new(profile, api_key, Billing::default())?;
+    let gateway = Gateway::new(profile, api_key, Billing::default(), None)?;
     Ok(ModelBundle {
         speech: gateway.clone(),
         brain: gateway.clone(),
@@ -96,6 +97,7 @@ impl Gateway {
         profile: &ProfileConfig,
         api_key: Option<&str>,
         billing: Billing,
+        image_limit: Option<u32>,
     ) -> Result<Arc<Self>, ModelError> {
         let endpoint = profile
             .endpoint
@@ -111,6 +113,7 @@ impl Gateway {
             verify_roi: None,
             transport: Transport::new(endpoint, Some(key), "authorization")?,
             model: profile.model.clone(),
+            image_limit,
             usage: UsageMeter::default(),
         }))
     }
@@ -325,8 +328,8 @@ fn read<T: DeserializeOwned>(value: Value) -> Result<T, ModelError> {
     serde_json::from_value(value).map_err(|_| invalid_response())
 }
 
-async fn observation(o: Observation) -> Result<Value, ModelError> {
-    let image = jpeg(o.frame, u32::MAX).await?;
+async fn observation(o: Observation, image_limit: Option<u32>) -> Result<Value, ModelError> {
+    let image = jpeg(o.frame, image_limit.unwrap_or(u32::MAX)).await?;
     Ok(json!({
         "observation_id":o.observation_id, "bounds":o.bounds, "monitors":o.monitors,
         "active_window":o.active_window, "pointer":o.pointer, "jpeg":image
@@ -355,13 +358,14 @@ impl Brain for Gateway {
     }
 
     fn open(&self, ctx: Ctx, input: Input<BrainInput>) -> Output<BrainEvent> {
-        let inputs = input.then(|input| async move {
+        let image_limit = self.image_limit;
+        let inputs = input.then(move |input| async move {
             Ok(match input {
                 BrainInput::FlushEpoch { .. } | BrainInput::RotateEpoch(_) => return Err(invalid_response()),
                 BrainInput::Text(text) => json!({"type":"text","text":text}),
                 BrainInput::Audio(pcm) => json!({"type":"audio","pcm":pcm}),
                 BrainInput::Observation {observation:o, scene_revision} => json!({
-                    "type":"observation","observation":observation(o).await?,"scene_revision":scene_revision
+                    "type":"observation","observation":observation(o, image_limit).await?,"scene_revision":scene_revision
                 }),
                 BrainInput::ToolResult{command_id,result} => response(command_id, tool_result(result)),
             })
@@ -516,12 +520,16 @@ impl Motor for Gateway {
         goal: MotorGoal,
         observations: Input<Observation>,
     ) -> Output<MotorEvent> {
-        let inputs = observations
-            .then(move |o| {
-                let goal = goal.clone();
-                async move { Ok(json!({"goal":goal,"observation":observation(o).await?})) }
-            })
-            .boxed();
+        let image_limit = self.image_limit;
+        let inputs =
+            observations
+                .then(move |o| {
+                    let goal = goal.clone();
+                    async move {
+                        Ok(json!({"goal":goal,"observation":observation(o, image_limit).await?}))
+                    }
+                })
+                .boxed();
         self.exchange(ctx, "/motor", inputs, |_, mut value, _| {
             let event = match value["type"].as_str() {
                 Some("target") => MotorEvent::Target {
@@ -567,6 +575,7 @@ impl Verify for Gateway {
     fn assess(&self, ctx: Ctx, check: Check) -> BoxFuture<'static, Result<Verdict, ModelError>> {
         let client = self.clone();
         let roi = self.verify_roi;
+        let image_limit = self.image_limit;
         Box::pin(async move {
             if roi.is_some() || check.target_roi.is_some() {
                 let local = super::motor::cancellable(&ctx, async {
@@ -579,8 +588,8 @@ impl Verify for Gateway {
             }
             let inputs = stream::once(async move {
                 let mut input = json!({
-                    "before": observation(check.before).await?,
-                    "after": observation(check.after).await?,
+                    "before": observation(check.before, image_limit).await?,
+                    "after": observation(check.after, image_limit).await?,
                     "expected_effect": check.expected_effect,
                     "stop_condition": check.stop_condition
                 });
@@ -617,7 +626,7 @@ mod tests {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let mut profile: ProfileConfig = toml::from_str("adapter='aggregate'").unwrap();
         profile.endpoint = Some(format!("ws://{}", listener.local_addr().unwrap()));
-        let brain = Gateway::new(&profile, Some("test"), Billing::default())
+        let brain = Gateway::new(&profile, Some("test"), Billing::default(), None)
             .unwrap()
             .brain(MotorMode::Grounded, false);
         let ctx = Ctx {

@@ -493,12 +493,15 @@ impl ProviderConfig {
             return Err(invalid("Remove literal credentials from provider settings"));
         }
         self.validate_references()?;
-        if self.kind.trim().is_empty()
-            || self.model.as_ref().is_some_and(|s| s.trim().is_empty())
-            || self.vision_max_edge == Some(0)
-        {
+        if self.kind.trim().is_empty() || self.model.as_ref().is_some_and(|s| s.trim().is_empty()) {
             return Err(invalid("Invalid provider kind, model or vision size"));
         }
+        crate::models::brain::Vision::from(self)
+            .validate()
+            .map_err(|error| {
+                let message = error.to_string();
+                invalid(&message)
+            })?;
         if let Some(protocol) = self.protocol.as_deref()
             && (protocol.trim().is_empty()
                 || crate::models::WireProtocol::from_name(protocol).is_none())

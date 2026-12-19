@@ -267,6 +267,109 @@ async fn standard_realtime_uses_one_wire_for_local_and_authenticated_presets() {
 }
 
 #[tokio::test]
+async fn routed_realtime_brain_applies_default_and_configured_vision_max_edge() {
+    for (configured, frame_size, expected) in [
+        (None, (2048, 1024), (1568, 784)),
+        (Some(320), (1024, 512), (320, 160)),
+    ] {
+        for (kind, protocol, model, path, qwen) in [
+            (
+                "openai",
+                "openai-realtime",
+                "gpt-4o",
+                "/v1/realtime?model=gpt-4o",
+                false,
+            ),
+            (
+                "qwen",
+                "dashscope-realtime",
+                "qwen3.8-omni-flash-realtime",
+                "/api-ws/v1/realtime?model=qwen3.8-omni-flash-realtime",
+                true,
+            ),
+        ] {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let vision = configured
+                .map(|edge| format!("vision_max_edge={edge}"))
+                .unwrap_or_default();
+            let extra = format!("model=\"{model}\"\napi_key_env=\"CARGO_PKG_NAME\"\n{vision}");
+            let models = models(
+                &listener,
+                kind,
+                protocol,
+                "",
+                &extra,
+                r#"brain="peer""#,
+                &SessionMeter::new(None),
+            );
+            let mut client = Client::open(models, context(ExecutionMode::Standard));
+            let mut ws = accept(&listener, path, Some("bearer")).await;
+            configure(&mut ws).await;
+            assert!(matches!(
+                client.next().await,
+                BrainEvent::EpochStarted { .. }
+            ));
+            let observation = || BrainInput::Observation {
+                scene_revision: 4,
+                observation: Observation {
+                    observation_id: 19,
+                    captured_at: Instant::now(),
+                    bounds: Rect {
+                        x: 0,
+                        y: 0,
+                        width: frame_size.0,
+                        height: frame_size.1,
+                    },
+                    frame: Arc::new(image::RgbaImage::new(frame_size.0, frame_size.1)),
+                    monitors: vec![],
+                    active_window: None,
+                    pointer: None,
+                },
+            };
+            if qwen {
+                client
+                    .input
+                    .unbounded_send(BrainInput::Audio(vec![1, -1]))
+                    .unwrap();
+                assert_eq!(read(&mut ws).await["type"], "input_audio_buffer.append");
+                client.input.unbounded_send(observation()).unwrap();
+            } else {
+                client
+                    .input
+                    .unbounded_send(BrainInput::Text("inspect".into()))
+                    .unwrap();
+                client.input.unbounded_send(observation()).unwrap();
+                let text = read(&mut ws).await;
+                assert_eq!(text["item"]["content"][0]["text"], "inspect");
+            }
+            let message = read(&mut ws).await;
+            let encoded = if qwen {
+                assert_eq!(message["type"], "input_image_buffer.append");
+                message["image"].as_str().unwrap().to_owned()
+            } else {
+                assert_eq!(message["type"], "conversation.item.create");
+                let content = &message["item"]["content"][0];
+                assert_eq!(content["type"], "input_image");
+                content["image_url"]
+                    .as_str()
+                    .unwrap()
+                    .strip_prefix("data:image/jpeg;base64,")
+                    .unwrap()
+                    .to_owned()
+            };
+            let bytes = STANDARD.decode(encoded).unwrap();
+            let image = image::load_from_memory(&bytes).unwrap();
+            assert_eq!(
+                (image.width(), image.height()),
+                expected,
+                "{kind} configured={configured:?}"
+            );
+            client.input.close_channel();
+        }
+    }
+}
+
+#[tokio::test]
 async fn three_protocols_share_warm_turns_pricing_and_the_next_dispatch_limit() {
     for (kind, protocol, model, path, unit_cost) in [
         (

@@ -20,7 +20,7 @@ use crate::{
         Brain, BrainEvent, BrainInput, Ctx, Input, ModelError, Output, Pcm, Speech, SpeechEvent,
         TurnAuthority,
         brain::{
-            EpochRotation, MotorMode, PromptEpoch, Usage, UsageMeter,
+            EpochRotation, MotorMode, PromptEpoch, Usage, UsageMeter, Vision,
             echo::EchoGate,
             history::{self, EpochId, EpochRotationReason, SessionMemory, StagedTurn},
             media, tools,
@@ -212,6 +212,7 @@ pub(in crate::models) struct Live {
     wire: Arc<dyn Fn() -> Box<dyn InteractiveWire> + Send + Sync>,
     routed: bool,
     blocks: bool,
+    vision: Vision,
     prefixes: Prefixes,
     usage: UsageMeter,
     billing: Billing,
@@ -235,10 +236,16 @@ impl Live {
             motor,
             routed,
             blocks: false,
+            vision: Vision::default(),
             prefixes: Default::default(),
             usage: Default::default(),
             billing: Default::default(),
         }
+    }
+
+    pub(in crate::models) fn with_vision(mut self, vision: Vision) -> Self {
+        self.vision = vision;
+        self
     }
 
     pub(in crate::models) fn routed(
@@ -329,6 +336,7 @@ impl Live {
             prefixes: self.prefixes.clone(),
             audio_policy: connection.wire.audio_policy(),
             blocks: self.blocks,
+            vision_max_edge: self.vision.vision_max_edge,
             usage: self.usage.clone(),
             motor: self.motor,
             ..Default::default()
@@ -491,6 +499,7 @@ impl Live {
                         prefixes: self.prefixes.clone(),
                         audio_policy: connection.wire.audio_policy(),
                         blocks: self.blocks,
+                        vision_max_edge: self.vision.vision_max_edge,
                         usage: self.usage.clone(),
                         motor: self.motor,
                         seq: session.seq,
@@ -664,6 +673,7 @@ impl Speech for Live {
 struct Session {
     audio_policy: AudioPolicy,
     blocks: bool,
+    vision_max_edge: u32,
     epoch: Option<PromptEpoch>,
     rotation: Option<EpochRotation>,
     replacement: Option<Arc<EpochSnapshot>>,
@@ -777,6 +787,7 @@ impl Session {
                 && decision.reason == FrameReason::Unchanged
                 && self.gate.last_sent_observation_id().is_some()
                 && self.scene.revision == revision;
+            let image_limit = self.vision_max_edge;
             self.encoding.push(
                 async move {
                     (
@@ -785,7 +796,7 @@ impl Session {
                         if skip {
                             Ok(None)
                         } else {
-                            media::realtime_jpeg(observation.frame, 1024)
+                            media::realtime_jpeg(observation.frame, image_limit)
                                 .await
                                 .map(Some)
                         },

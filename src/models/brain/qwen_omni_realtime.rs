@@ -4,7 +4,7 @@ use serde_json::{Value, json};
 use url::Url;
 
 use super::{
-    Arc, Brain, ModelError, MotorMode, ProfileConfig, openai_compat,
+    Arc, Brain, ModelError, MotorMode, ProfileConfig, Vision, openai_compat,
     transport::{Socket, Transport},
 };
 use crate::{
@@ -61,10 +61,11 @@ pub(super) fn build(
     profile: &ProfileConfig,
     api_key: Option<&str>,
     motor: MotorMode,
+    vision: Vision,
 ) -> Result<Arc<dyn Brain>, ModelError> {
-    Ok(Arc::new(DashScopeRealtime::client(
-        profile, api_key, motor,
-    )?))
+    Ok(Arc::new(
+        DashScopeRealtime::client(profile, api_key, motor)?.with_vision(vision),
+    ))
 }
 
 #[derive(Clone)]

@@ -501,7 +501,7 @@ async fn openai_resizes_and_replaces_screens_including_post_tool_images() {
             .strip_prefix("data:image/jpeg;base64,")
             .unwrap();
         let decoded = image::load_from_memory(&STANDARD.decode(jpeg).unwrap()).unwrap();
-        assert_eq!((decoded.width(), decoded.height()), (1024, 512));
+        assert_eq!((decoded.width(), decoded.height()), (1568, 784));
         first
             .chat(&[chat_tool("inspect", "inspect", "{}")], "tool_calls")
             .await;
@@ -2551,6 +2551,86 @@ async fn incomplete_ambiguous_or_conflicting_chat_calls_fail_before_any_action()
             Err(ModelError::Protocol(_))
         ));
         server.await.unwrap();
+    }
+}
+
+#[tokio::test]
+async fn live_respects_default_and_configured_vision_limits() {
+    for (configured, frame_size, expected) in [
+        (None, (2048, 1024), (1568, 784)),
+        (Some(320), (1024, 512), (320, 160)),
+    ] {
+        let listener = bind().await;
+        let profile = live_profile(&listener);
+        let vision = match configured {
+            Some(limit) => brain::Vision {
+                vision_max_edge: limit,
+                image_detail: "auto".into(),
+            },
+            None => brain::Vision::default(),
+        };
+        let live = brain::build_with_vision(
+            &profile,
+            Some("live-test"),
+            brain::MotorMode::Unspecified,
+            vision,
+        )
+        .unwrap();
+        let server = tokio::spawn(async move {
+            let mut ws = live_server(&listener, true).await;
+            assert!(receive(&mut ws).await["realtimeInput"]["audio"].is_object());
+            let video = receive(&mut ws).await;
+            let data = STANDARD
+                .decode(video["realtimeInput"]["video"]["data"].as_str().unwrap())
+                .unwrap();
+            let image = image::load_from_memory(&data).unwrap();
+            assert_eq!((image.width(), image.height()), expected);
+            assert_eq!(
+                receive(&mut ws).await["realtimeInput"]["audioStreamEnd"],
+                true
+            );
+            send(&mut ws, json!({"serverContent":{"turnComplete":true}})).await;
+        });
+        let events = run(
+            &*live,
+            vec![
+                BrainInput::Audio(vec![55]),
+                frame(11, frame_size.0, frame_size.1),
+            ],
+        )
+        .await;
+        assert_eq!(events, [BrainEvent::Finished]);
+        server.await.unwrap();
+    }
+}
+
+#[tokio::test]
+async fn direct_brain_build_rejects_invalid_vision_limits() {
+    let listener = bind().await;
+    for (edge, detail) in [(0, "auto"), (4097, "auto"), (1568, "bogus")] {
+        let error = brain::build_with_vision(
+            &profile(&listener, "openai-compat"),
+            Some("key"),
+            brain::MotorMode::Unspecified,
+            brain::Vision {
+                vision_max_edge: edge,
+                image_detail: detail.into(),
+            },
+        )
+        .err()
+        .unwrap();
+        assert!(
+            matches!(error, ModelError::Config(_)),
+            "{edge}/{detail}: {error}"
+        );
+        assert!(
+            error.to_string().contains(if detail == "bogus" {
+                "vision_detail"
+            } else {
+                "vision_max_edge"
+            }),
+            "{edge}/{detail}: {error}"
+        );
     }
 }
 

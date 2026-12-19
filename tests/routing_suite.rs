@@ -1,5 +1,7 @@
 use std::{sync::Arc, time::Duration};
 
+use base64::{Engine, engine::general_purpose::STANDARD};
+
 use deskdive::{
     desktop::{NormPoint, Observation, Rect},
     models::{
@@ -2525,6 +2527,81 @@ async fn unpriced_remote_calls_are_refused_before_transport_only_when_capped() {
             meter.reserve(&route).unwrap();
             assert!(meter.has_unknown());
         }
+    }
+}
+
+#[tokio::test]
+async fn routed_aggregate_applies_only_explicit_vision_max_edge() {
+    use deskdive::{
+        config::{AppConfig, EnvFileStore},
+        models::routing::build_models_for_app,
+    };
+    for (limit, expected) in [(None, (1024, 512)), (Some(500), (500, 250))] {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let vision = limit
+            .map(|edge| format!("vision_max_edge={edge}"))
+            .unwrap_or_default();
+        let app = AppConfig::from_toml_str(&format!(
+            r#"
+            version=1
+            [routing]
+            brain="router"
+            [providers.router]
+            kind="aggregate"
+            endpoint="http://{}/v1"
+            api_key_env="CARGO_PKG_NAME"
+            {vision}
+        "#,
+            listener.local_addr().unwrap()
+        ))
+        .unwrap();
+        let home = tempfile::tempdir().unwrap();
+        let brain = build_models_for_app(&app, &EnvFileStore::new(home.path().join("env")))
+            .unwrap()
+            .brain;
+        let server = tokio::spawn(async move {
+            let (socket, header, body) = read_request(&listener, "brain").await;
+            assert!(
+                header
+                    .lines()
+                    .any(|line| line.starts_with("authorization: Bearer "))
+            );
+            let body: Value = serde_json::from_slice(&body).unwrap();
+            assert_eq!(body["input"]["type"], "observation");
+            let jpeg = body["input"]["observation"]["jpeg"].as_str().unwrap();
+            let bytes = STANDARD.decode(jpeg).unwrap();
+            let image = image::load_from_memory(&bytes).unwrap();
+            assert_eq!((image.width(), image.height()), expected);
+            respond(socket, "application/x-ndjson", r#"{"type":"finished"}"#).await;
+        });
+        let observation = Observation {
+            observation_id: 9,
+            captured_at: Instant::now(),
+            bounds: Rect {
+                x: 0,
+                y: 0,
+                width: 1024,
+                height: 512,
+            },
+            frame: Arc::new(image::RgbaImage::new(1024, 512)),
+            monitors: vec![],
+            active_window: None,
+            pointer: None,
+        };
+        let events = brain
+            .open(
+                ctx(),
+                stream::iter([BrainInput::Observation {
+                    observation,
+                    scene_revision: 4,
+                }])
+                .boxed(),
+            )
+            .try_collect::<Vec<_>>()
+            .await
+            .unwrap();
+        assert_eq!(events, [BrainEvent::Finished]);
+        server.await.unwrap();
     }
 }
 

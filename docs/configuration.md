@@ -58,6 +58,16 @@ In `v0.4.0`, generic and local provider kinds do **not** silently inject hardcod
 
 If `model` is omitted on these kinds, DeskDive returns a configuration error. Official single-protocol endpoints keep aligned defaults: `deepseek-chat` -> `deepseek-chat`, `gemini-live` -> `gemini-4-live`, and `qwen-omni-realtime` -> `qwen3.8-omni-flash-realtime`.
 
+## Vision screenshot resolution
+
+The routed `brain` role resizes screenshots so the longest edge fits `vision_max_edge`. The default is **1568 px**; set `vision_max_edge` under `[providers.<name>]` (valid `1..=4096`) to trade image detail for lower token cost or latency. This applies to bounded HTTP brain providers (Chat, Responses, Gemini HTTP) and realtime brain streams (Gemini Live, OpenAI Realtime, Qwen Omni Realtime).
+
+The routed aggregate gateway keeps full-resolution frames by default and applies `vision_max_edge` only when it is explicitly set. The legacy `aggregate::build` path keeps full-resolution frames.
+
+These settings do not apply to every role that can receive an image. When a shared provider is bound to both `brain` and `verify`, `vision_max_edge` and `vision_detail` affect only the `brain` route. Ordinary visual `verify` checks, `decide`, and `motor` vision paths still send original-resolution PNGs without `vision_detail`, and motor grounding caps independently at 1280 px.
+
+`vision_detail` selects `"auto"` (default), `"high"`, `"low"`, or `"original"` for bounded HTTP brain providers that accept a detail hint (Chat/OpenAI-compatible and Responses). Gemini HTTP and realtime brain streams currently ignore `vision_detail`.
+
 ## Storing API keys privately
 
 Use either standard environment variables (`DEEPSEEK_API_KEY`, `GEMINI_API_KEY`, `DASHSCOPE_API_KEY`, `OPENAI_API_KEY`, `ANTHROPIC_API_KEY`) or DeskDive's owner-only credentials store (`~/.config/deskdive/env`, `chmod 600`):
