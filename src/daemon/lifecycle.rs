@@ -66,5 +66,7 @@ pub struct DaemonStatus {
     #[serde(default)]
     pub permission_pending: bool,
     #[serde(default)]
+    pub capture_regions: bool,
+    #[serde(default)]
     pub instance: Option<InstanceMetadata>,
 }

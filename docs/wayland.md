@@ -39,3 +39,11 @@ Run `deskdive register` once (or `deskdive register --overwrite` to update an ex
 Because current Wayland pointer backends do not expose physical input origin, `Confirm` and ACP permission cards return `Unavailable` on native Wayland (fail-closed). On Wayland desktops that provide XWayland, `--session x11` remains available for full interactive confirmation.
 
 Wayland compositors vary across distributions and GPU drivers. Issues and PRs with `deskdive doctor --json` output are welcome in the issue tracker or the Wayland thread in GitHub Discussions.
+
+## Normalized capture regions
+
+On mixed-DPI or multi-monitor desktops the full virtual desktop preserves each monitor's native pixels, so lower-DPI monitors can be separated by black padding in the composite. Request a full-resolution crop of one monitor or a small area such as text with a normalized `region` (fractions `[0,1]` measured from the selected monitor or virtual desktop, never pixels):
+
+- The model's `inspect` tool accepts `{"region":{"x":0.75,"y":0,"width":0.25,"height":0.1}}`, and subsequent point actions map within that crop until `inspect` with no region resets to the full view. Confirmation, risk checks and verification keep the active crop.
+- MCP `desktop_observe` accepts the same `region` alongside `monitor_id` and `max_size`, but not together with pixel `roi`. Unlike `roi` (which keeps full-source action bounds), a `region` observation reports the crop as its bounds and subsequent `desktop_act` points are normalized within that cropped frame. Older attached daemons without region support reject the request instead of returning a silently widened frame.
+- Crops are captured from native pixels before any model-side resizing. Regions that extend modestly past the right or bottom edge are clamped to the screen; pixel-scale extents, negative origins, zero dimensions and malformed regions are rejected.

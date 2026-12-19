@@ -487,6 +487,7 @@ async fn external_turn_settles_ready_or_listening_and_records_monitor_local_geom
                 .observe(CaptureRequest {
                     monitor_id: Some("main".into()),
                     max_size: Some((32, 32)),
+                    region: None,
                 })
                 .await
                 .unwrap();

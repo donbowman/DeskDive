@@ -1145,6 +1145,7 @@ async fn model_coordinates_need_an_explicit_visible_frame_but_queries_can_start_
         }),
         Update::Ready(Action::Inspect {
             target: Some(target),
+            region: None,
         }),
         Update::Ready(Action::Circle {
             center: point,
@@ -1285,7 +1286,10 @@ async fn duplex_barge_in_requires_delivery_of_the_next_capture_on_the_retained_e
         &io,
         &brain,
         envelope(&resumed),
-        Update::Ready(Action::Inspect { target: None }),
+        Update::Ready(Action::Inspect {
+            target: None,
+            region: None,
+        }),
     )
     .await;
     assert!(matches!(result, ResultMsg::Executed { .. }));
@@ -1500,6 +1504,7 @@ async fn client_observe_cannot_change_or_supply_the_dialogue_frame() {
         .observe(CaptureRequest {
             monitor_id: Some("remote".into()),
             max_size: Some((100, 100)),
+            region: None,
         })
         .await
         .unwrap();

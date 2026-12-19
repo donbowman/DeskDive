@@ -8,7 +8,7 @@ use serde_json::{Value, json};
 use super::{BrainEvent, Ctx, ModelError};
 use crate::{
     control::{Action, ActionBlock, ControlError, ControlValidation, Envelope, Update},
-    desktop::{MouseButton, NormPoint, Rect},
+    desktop::{MouseButton, NormPoint, NormRect, Rect},
     models::Target,
     overlay::OverlayShape,
 };
@@ -71,6 +71,12 @@ pub(in crate::models) fn declarations(motor: super::MotorMode) -> Vec<Value> {
             "properties":{"query":string,"point":point}
         })
     };
+    let norm_rect = json!({
+        "type":"object",
+        "description":"Optional screen rectangle as fractions of the full selected monitor or virtual desktop from top left (0,0) to bottom right (1,1), never pixels. Always measured against the full desktop, not nested inside a previous crop. Minor right/bottom edge overshoot is clamped; pixel-scale extents greater than 1 are rejected.",
+        "properties":{"x":coordinate,"y":coordinate,"width":coordinate,"height":coordinate},
+        "required":["x","y","width","height"]
+    });
     let signed = json!({"type":"integer","minimum":i32::MIN,"maximum":i32::MAX});
     let size = json!({"type":"integer","minimum":1,"maximum":u32::MAX});
     let rect = json!({
@@ -125,8 +131,8 @@ pub(in crate::models) fn declarations(motor: super::MotorMode) -> Vec<Value> {
         function("text", "Type text", json!({"text":string}), &["text"]),
         function(
             "inspect",
-            "Inspect the screen or target",
-            json!({"target":target}),
+            "Inspect the screen or target. Provide region as fractions of the full selected monitor or virtual desktop [0,1] to capture a full-resolution crop, for example to read small text or isolate one monitor; the crop is returned as the next image. Subsequent point actions use coordinates within that crop until inspect with no region resets to the full view. Provide target only to locate a target with a grounding model. Omit both to refresh the full view.",
+            json!({"target":target,"region":norm_rect}),
             &[],
         ),
         function(
@@ -596,6 +602,25 @@ fn point(value: &Value, field: &str) -> Result<NormPoint, ModelError> {
     })
 }
 
+fn norm_rect(value: &Value, field: &str) -> Result<NormRect, ModelError> {
+    if !value.is_object() {
+        return Err(invalid(format!(
+            "{field} must be an object with x, y, width and height in [0,1]"
+        )));
+    }
+    let axis = |key: &str| {
+        value[key]
+            .as_f64()
+            .ok_or_else(|| invalid(format!("{field}.{key} must be a number in [0,1]")))
+    };
+    Ok(NormRect {
+        x: axis("x")?,
+        y: axis("y")?,
+        width: axis("width")?,
+        height: axis("height")?,
+    })
+}
+
 fn rect(value: &Value, field: &str) -> Result<Rect, ModelError> {
     Ok(Rect {
         x: integer(
@@ -786,13 +811,22 @@ fn parse(name: &str, args: &Value) -> Result<Update, ModelError> {
                 invalid(r#"chord must be an array of key names, e.g. ["Ctrl","L"]"#)
             })?,
         },
-        "inspect" => Action::Inspect {
-            target: args
+        "inspect" => {
+            let target = args
                 .get("target")
                 .filter(|v| !v.is_null())
                 .map(|v| target(v, "target"))
-                .transpose()?,
-        },
+                .transpose()?;
+            let region = args
+                .get("region")
+                .filter(|v| !v.is_null())
+                .map(|v| norm_rect(v, "region"))
+                .transpose()?;
+            if target.is_some() && region.is_some() {
+                return Err(invalid("inspect accepts target or region, not both"));
+            }
+            Action::Inspect { target, region }
+        }
         "circle" => Action::Circle {
             center: point(&args["center"], "center")?,
             radius_px: args["radius_px"]
@@ -823,7 +857,8 @@ pub fn valid_point(p: NormPoint) -> bool {
     (0.0..=1.0).contains(&p.x) && (0.0..=1.0).contains(&p.y)
 }
 
-fn validated(update: Update) -> Result<Update, ModelError> {
+fn validated(mut update: Update) -> Result<Update, ModelError> {
+    ControlValidation::normalize(&mut update);
     ControlValidation::update(&update).map_err(|error| match error {
         ControlError::InvalidRequest(reason) => invalid(reason),
         other => invalid(other.to_string()),
@@ -1034,6 +1069,103 @@ mod tests {
                     {"type_text":{"text":"4"}}
                 ]}),
                 true,
+            )
+            .is_err()
+        );
+    }
+    #[test]
+    fn inspect_accepts_a_normalized_region_crop_without_a_target() {
+        let region = NormRect {
+            x: 0.75,
+            y: 0.0,
+            width: 0.25,
+            height: 0.1,
+        };
+        assert_eq!(
+            update("inspect", json!({"region": region})).unwrap(),
+            Update::Ready(Action::Inspect {
+                target: None,
+                region: Some(region),
+            })
+        );
+        assert_eq!(
+            update("inspect", json!({})).unwrap(),
+            Update::Ready(Action::Inspect {
+                target: None,
+                region: None,
+            })
+        );
+        let target = json!({"point":{"x":0.5,"y":0.5}});
+        assert_eq!(
+            update("inspect", json!({"target": target})).unwrap(),
+            Update::Ready(Action::Inspect {
+                target: Some(Target::Point(NormPoint { x: 0.5, y: 0.5 })),
+                region: None,
+            })
+        );
+        assert!(update("inspect", json!({"target": target, "region": region})).is_err());
+        let clamped = update(
+            "inspect",
+            json!({"region":{"x":0.77,"y":0.02,"width":0.35,"height":0.06}}),
+        )
+        .unwrap();
+        let Update::Ready(Action::Inspect {
+            target: None,
+            region: Some(clamped),
+        }) = clamped
+        else {
+            panic!("expected an inspect region");
+        };
+        assert_eq!((clamped.x, clamped.y), (0.77, 0.02));
+        assert!((clamped.width - 0.23).abs() < 1e-12, "{clamped:?}");
+        assert!((clamped.height - 0.06).abs() < 1e-12, "{clamped:?}");
+        let clamped_bottom = update(
+            "inspect",
+            json!({"region":{"x":0.1,"y":0.95,"width":0.2,"height":0.2}}),
+        )
+        .unwrap();
+        let Update::Ready(Action::Inspect {
+            region: Some(clamped_bottom),
+            ..
+        }) = clamped_bottom
+        else {
+            panic!("expected an inspect region");
+        };
+        assert!(
+            (clamped_bottom.height - 0.05).abs() < 1e-12,
+            "{clamped_bottom:?}"
+        );
+        for bad in [
+            json!({"region":{"x":0.9,"y":0.0,"width":0.0,"height":0.1}}),
+            json!({"region":{"x":1.0,"y":0.0,"width":0.1,"height":0.1}}),
+            json!({"region":{"x":-0.1,"y":0.0,"width":0.2,"height":0.1}}),
+            json!({"region":{"x":0.0,"y":0.0,"width":0.5}}),
+            json!({"region":"right"}),
+            json!({"region":{"x":0.0,"y":0.0,"width":1920.0,"height":1080.0}}),
+            json!({"region":{"x":0.5,"y":0.5,"width":400.0,"height":300.0}}),
+        ] {
+            assert!(update("inspect", bad.clone()).is_err(), "{bad}");
+        }
+        let gateway = gateway_update(
+            super::super::MotorMode::Unspecified,
+            json!({"ready":{"inspect":{"region":{"x":0.77,"y":0.02,"width":0.35,"height":0.06}}}}),
+        )
+        .map_err(|failure| failure.error)
+        .unwrap();
+        assert!(matches!(
+            gateway,
+            Update::Ready(Action::Inspect {
+                region: Some(NormRect { x, y, width, height }),
+                ..
+            }) if (x - 0.77).abs() < 1e-12
+                && (y - 0.02).abs() < 1e-12
+                && (width - 0.23).abs() < 1e-12
+                && (height - 0.06).abs() < 1e-12
+        ));
+        assert!(
+            gateway_update(
+                super::super::MotorMode::Unspecified,
+                json!({"ready":{"inspect":{"region":{"x":0.0,"y":0.0,"width":1920.0,"height":1080.0}}}}),
             )
             .is_err()
         );

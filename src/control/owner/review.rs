@@ -129,7 +129,7 @@ impl Owner {
             let result = async {
                 work.wait(work.desktop.release_all_inputs()).await?;
                 let frame = work.capture(work.capture_request.clone()).await?;
-                scene.bounds = frame.bounds;
+                scene.bounds = source_bounds(&work.capture_request, &frame).unwrap_or(frame.bounds);
                 let pin = match update {
                     Update::Ready(Action::Wait(delay)) => ResolvedAction::wait(&frame, delay),
                     _ => {

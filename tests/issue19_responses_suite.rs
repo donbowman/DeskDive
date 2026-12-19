@@ -667,7 +667,15 @@ async fn tool_calls_are_ordered_reconciled_once_and_followed_by_the_latest_scree
         .await,
         [
             BrainEvent::TextDelta("working".into()),
-            action("a", 1, 41, Action::Inspect { target: None }),
+            action(
+                "a",
+                1,
+                41,
+                Action::Inspect {
+                    target: None,
+                    region: None
+                }
+            ),
             action("b", 2, 41, Action::Text("go".into())),
         ]
     );
@@ -975,7 +983,15 @@ async fn interleaved_reasoning_messages_and_calls_replay_in_output_index_order()
     assert_eq!(
         run(&*model, vec![frame(1, 8, 4), BrainInput::Text("go".into())]).await,
         [
-            action("a", 1, 1, Action::Inspect { target: None }),
+            action(
+                "a",
+                1,
+                1,
+                Action::Inspect {
+                    target: None,
+                    region: None
+                }
+            ),
             action("b", 2, 1, Action::Text("go".into())),
         ]
     );
@@ -1010,7 +1026,15 @@ async fn delta_only_text_after_call_keeps_explicit_output_index_order() {
         run(&*model, vec![frame(1, 8, 4), BrainInput::Text("go".into())]).await,
         [
             BrainEvent::TextDelta("checking".into()),
-            action("a", 1, 1, Action::Inspect { target: None }),
+            action(
+                "a",
+                1,
+                1,
+                Action::Inspect {
+                    target: None,
+                    region: None
+                }
+            ),
         ]
     );
     assert_eq!(

@@ -43,18 +43,34 @@ impl Owner {
     }
 
     pub(super) fn target_capture(&self, reply: &Destination) -> CaptureRequest {
-        let mut request = self.config.capture.clone();
         if reply.caller.is_some()
             && let Some(frame) = &self.client_observation
-            && !frame.monitors.is_empty()
         {
-            request.monitor_id = frame
-                .monitors
-                .iter()
-                .find(|m| m.bounds == frame.bounds)
-                .map(|m| m.id.clone());
+            // A normalized crop defines a different coordinate frame and must
+            // survive risk checks, confirmation and verification.
+            if let Some(request) = &self.client_capture_request
+                && request.region.is_some()
+            {
+                let mut request = request.clone();
+                // max_size only shapes the client view; action captures keep
+                // the configured verification resolution.
+                request.max_size = self.config.capture.max_size;
+                return request;
+            }
+            // Without a crop, review/confirmation intentionally ignore cached
+            // MCP capture options and use the configured view, except that a
+            // full-monitor observation pins its matching monitor.
+            let mut request = self.config.capture.clone();
+            if !frame.monitors.is_empty() {
+                request.monitor_id = frame
+                    .monitors
+                    .iter()
+                    .find(|m| m.bounds == frame.bounds)
+                    .map(|m| m.id.clone());
+            }
+            return request;
         }
-        request
+        self.capture_request.clone()
     }
 
     pub(super) async fn settle_turn(&mut self) {
@@ -110,6 +126,9 @@ impl Owner {
             .await;
         self.status.session_id = Uuid::new_v4().to_string();
         self.client_observation = None;
+        self.client_capture_request = None;
+        self.last = None;
+        self.status.observation_id = None;
         self.capture_request = self.config.capture.clone();
         if next_state == Ready {
             self.listen();
@@ -199,6 +218,9 @@ impl Owner {
         self.audio_queue.clear();
         self.clear_playback();
         self.hud_command = None;
+        self.capture_request = self.config.capture.clone();
+        self.last = None;
+        self.status.observation_id = self.client_id();
         self.instant_turn = false;
         self.takeover_until = None;
         self.status.generation_id += 1;
@@ -264,6 +286,7 @@ impl Owner {
         self.status.observation_id = None;
         self.last = None;
         self.client_observation = None;
+        self.client_capture_request = None;
         self.shapes.clear();
         let drained = self.drain_cancelled(true, cause).await;
         self.record_outcome(if state == Terminated {
@@ -336,6 +359,7 @@ impl Owner {
                     self.record_outcome(CommandOutcome::AppliedUnverified);
                     self.last = None;
                     self.client_observation = None;
+                    self.client_capture_request = None;
                     self.status.observation_id = None;
                     reply.tool = None;
                     self.finish_step(reply, approval, Ok(message));

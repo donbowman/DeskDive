@@ -11,8 +11,8 @@ use deskdive::{
     control::*,
     desktop::{
         Capabilities, CaptureRequest, DesktopBackend, DesktopError, FakeDesktop, FocusCandidate,
-        InputEvent, InputKind, InputSource, MouseButton, NormPoint, Observation, PointerState,
-        Primitive, Receipt, Rect, WindowInfo,
+        InputEvent, InputKind, InputSource, MouseButton, NormPoint, NormRect, Observation,
+        PointerState, Primitive, Receipt, Rect, WindowInfo,
     },
     models::{
         BrainEvent, BrainInput, Ctx, Input, ModelBundle, ModelCapabilities, ModelError, MotorEvent,
@@ -75,6 +75,7 @@ async fn capture_excludes_the_hud_and_restores_even_after_a_backend_error() {
         .observe(CaptureRequest {
             monitor_id: Some("missing".into()),
             max_size: None,
+            region: None,
         })
         .await;
     assert!(matches!(
@@ -1294,7 +1295,13 @@ async fn fourth_brain_click_or_text_is_blocked_and_a_different_action_can_execut
             ));
             assert_eq!(io.applied.lock().unwrap().len(), index + 1);
         }
-        for action in [Action::Inspect { target: None }, Action::Clear] {
+        for action in [
+            Action::Inspect {
+                target: None,
+                region: None,
+            },
+            Action::Clear,
+        ] {
             assert!(matches!(
                 brain_submit(&io, &control, Update::Ready(action)).await,
                 ResultMsg::Executed { .. }
@@ -2205,6 +2212,7 @@ async fn locate_is_read_only_and_scene_deltas_append_until_a_clear() {
         &control,
         Update::Ready(Action::Inspect {
             target: Some(Target::Query("icon".into())),
+            region: None,
         }),
     )
     .await
@@ -2236,6 +2244,402 @@ async fn locate_is_read_only_and_scene_deltas_append_until_a_clear() {
         .unwrap();
     assert!(io.scenes.lock().unwrap().last().unwrap().shapes.is_empty());
     assert!(io.applied.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn inspect_region_captures_the_crop_and_inspect_without_region_resets_it() {
+    let io = Arc::new(Harness::default());
+    let control = io.start().await;
+    let region = NormRect {
+        x: 0.75,
+        y: 0.0,
+        width: 0.25,
+        height: 0.1,
+    };
+    let status = control.status().await.unwrap();
+    let result = control
+        .submit(
+            envelope(&status),
+            Update::Ready(Action::Inspect {
+                target: None,
+                region: Some(region),
+            }),
+        )
+        .await
+        .unwrap();
+    assert!(matches!(result, ResultMsg::Executed { .. }));
+    let after = control.status().await.unwrap();
+    assert_ne!(after.observation_id, status.observation_id);
+    {
+        let requests = io.requests.lock().unwrap();
+        let last = requests.last().unwrap();
+        assert_eq!(last.region, Some(region));
+    }
+    let result = control
+        .submit(
+            envelope(&after),
+            Update::Ready(Action::Inspect {
+                target: None,
+                region: None,
+            }),
+        )
+        .await
+        .unwrap();
+    assert!(matches!(result, ResultMsg::Executed { .. }));
+    assert_eq!(io.requests.lock().unwrap().last().unwrap().region, None);
+}
+
+#[tokio::test]
+async fn instant_command_after_cropped_inspect_resets_to_the_full_capture() {
+    let io = Arc::new(Harness::default());
+    let control = io.start().await;
+    let region = NormRect {
+        x: 0.75,
+        y: 0.0,
+        width: 0.25,
+        height: 0.1,
+    };
+    let status = control.status().await.unwrap();
+    control
+        .submit(
+            envelope(&status),
+            Update::Ready(Action::Inspect {
+                target: None,
+                region: Some(region),
+            }),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        io.requests.lock().unwrap().last().unwrap().region,
+        Some(region)
+    );
+    let crop_id = control.status().await.unwrap().observation_id.unwrap();
+    let requests_before = io.requests.lock().unwrap().len();
+    control.command("scroll down".into()).await.unwrap();
+    timeout(Duration::from_secs(2), async {
+        while io.applied.lock().unwrap().is_empty() {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(io.requests.lock().unwrap().last().unwrap().region, None);
+    assert!(io.requests.lock().unwrap().len() > requests_before);
+    assert!(matches!(
+        io.applied.lock().unwrap().as_slice(),
+        [(id, Primitive::Scroll { target, delta: -3 })]
+            if *id != crop_id && *target == NormPoint { x: 0.5, y: 0.5 }
+    ));
+}
+
+#[tokio::test]
+async fn inspect_region_click_dispatches_in_crop_and_reset_uses_full_bounds() {
+    let io = Arc::new(Harness::default());
+    let control = start_responsive(&io).await;
+    let region = NormRect {
+        x: 0.25,
+        y: 0.25,
+        width: 0.5,
+        height: 0.5,
+    };
+    submit(
+        &control,
+        Update::Ready(Action::Inspect {
+            target: None,
+            region: Some(region),
+        }),
+    )
+    .await
+    .unwrap();
+    let crop = control.status().await.unwrap();
+    let crop_id = crop.observation_id.unwrap();
+    let target = Target::Point(NormPoint { x: 0.5, y: 0.5 });
+    let click = Update::Ready(Action::Click {
+        target: target.clone(),
+        button: MouseButton::Left,
+        count: 1,
+    });
+    assert!(matches!(
+        submit(&control, click.clone()).await.unwrap(),
+        ResultMsg::Executed { .. } | ResultMsg::Verified(_)
+    ));
+    {
+        let applied = io.applied.lock().unwrap();
+        assert_eq!(applied[0].0, crop_id);
+        assert!(
+            matches!(applied[0].1, Primitive::Click { point, .. } if point == NormPoint { x: 0.5, y: 0.5 })
+        );
+    }
+    {
+        let requests = io.requests.lock().unwrap();
+        assert_eq!(requests.last().unwrap().region, Some(region));
+    }
+    submit(
+        &control,
+        Update::Ready(Action::Inspect {
+            target: None,
+            region: None,
+        }),
+    )
+    .await
+    .unwrap();
+    let full = control.status().await.unwrap();
+    assert_ne!(full.observation_id, Some(crop_id));
+    assert!(matches!(
+        submit(&control, click).await.unwrap(),
+        ResultMsg::Executed { .. } | ResultMsg::Verified(_)
+    ));
+    let applied = io.applied.lock().unwrap().clone();
+    assert_eq!(applied[1].0, full.observation_id.unwrap());
+    assert_eq!(io.requests.lock().unwrap().last().unwrap().region, None);
+}
+
+#[tokio::test]
+async fn confirmation_and_verification_preserve_the_active_inspect_region() {
+    let io = Arc::new(Harness::default());
+    let mut cfg = support::config();
+    cfg.execution_mode = ExecutionMode::StepConfirm;
+    let control = io.start_with_config(cfg).await;
+    let region = NormRect {
+        x: 0.5,
+        y: 0.25,
+        width: 0.5,
+        height: 0.5,
+    };
+    submit(
+        &control,
+        Update::Ready(Action::Inspect {
+            target: None,
+            region: Some(region),
+        }),
+    )
+    .await
+    .unwrap();
+    let observed = control.status().await.unwrap();
+    let crop_id = observed.observation_id.unwrap();
+    let requests_before = io.requests.lock().unwrap().len();
+    let result = submit(
+        &control,
+        Update::Ready(Action::Click {
+            target: Target::Point(NormPoint { x: 0.5, y: 0.5 }),
+            button: MouseButton::Left,
+            count: 1,
+        }),
+    )
+    .await
+    .unwrap();
+    assert!(matches!(result, ResultMsg::Nack { .. }));
+    let reviewing = control.status().await.unwrap();
+    assert_eq!(reviewing.state, SessionState::Reviewing);
+    let id = reviewing.review_id.unwrap();
+    click_confirm(&io, &control, id).await.unwrap();
+    timeout(Duration::from_secs(2), async {
+        while io.applied.lock().unwrap().is_empty() {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    let requests = io.requests.lock().unwrap();
+    assert!(
+        requests[requests_before..]
+            .iter()
+            .all(|request| request.region == Some(region)),
+        "review and verification must keep the crop: {:?}",
+        &requests[requests_before..]
+    );
+    assert_ne!(io.applied.lock().unwrap()[0].0, crop_id);
+}
+
+#[tokio::test]
+async fn overlay_annotations_stay_anchored_to_desktop_pixels_across_crops() {
+    let io = Arc::new(Harness::default());
+    let control = io.start().await;
+    let base = Rect {
+        x: -20,
+        y: 10,
+        width: 640,
+        height: 480,
+    };
+    let region = NormRect {
+        x: 0.25,
+        y: 0.25,
+        width: 0.5,
+        height: 0.5,
+    };
+    let crop = region.to_rect(base).unwrap();
+    submit(
+        &control,
+        Update::Ready(Action::Inspect {
+            target: None,
+            region: Some(region),
+        }),
+    )
+    .await
+    .unwrap();
+    let status = control.status().await.unwrap();
+    let shapes = vec![
+        OverlayShape::Circle {
+            center: NormPoint { x: 0.5, y: 0.5 },
+            radius_px: 8.0,
+        },
+        OverlayShape::Arrow {
+            from: NormPoint { x: 0.25, y: 0.25 },
+            to: NormPoint { x: 0.75, y: 0.75 },
+        },
+        OverlayShape::Label {
+            at: NormPoint { x: 0.5, y: 0.25 },
+            text: "here".into(),
+        },
+        OverlayShape::Box {
+            bounds: Rect {
+                x: 120,
+                y: 100,
+                width: 20,
+                height: 10,
+            },
+        },
+    ];
+    submit(
+        &control,
+        Update::SceneDelta {
+            base_revision: status.scene_revision,
+            changes: shapes.clone(),
+        },
+    )
+    .await
+    .unwrap();
+    let first = io.scenes.lock().unwrap().last().unwrap().clone();
+    assert_eq!(first.bounds, base);
+    assert_eq!(first.shapes.len(), shapes.len());
+    let physical = |point: NormPoint| point.to_pixel(first.bounds).unwrap();
+    let expected = |point: NormPoint| point.to_pixel(crop).unwrap();
+    let OverlayShape::Circle { center, .. } = &first.shapes[0] else {
+        panic!("expected circle");
+    };
+    assert_eq!(physical(*center), expected(NormPoint { x: 0.5, y: 0.5 }));
+    let OverlayShape::Arrow { from, to } = &first.shapes[1] else {
+        panic!("expected arrow");
+    };
+    assert_eq!(physical(*from), expected(NormPoint { x: 0.25, y: 0.25 }));
+    assert_eq!(physical(*to), expected(NormPoint { x: 0.75, y: 0.75 }));
+    let OverlayShape::Label { at, .. } = &first.shapes[2] else {
+        panic!("expected label");
+    };
+    assert_eq!(physical(*at), expected(NormPoint { x: 0.5, y: 0.25 }));
+    assert_eq!(
+        first.shapes[3],
+        OverlayShape::Box {
+            bounds: Rect {
+                x: 120,
+                y: 100,
+                width: 20,
+                height: 10,
+            },
+        }
+    );
+    let next_region = NormRect {
+        x: 0.5,
+        y: 0.0,
+        width: 0.25,
+        height: 0.5,
+    };
+    submit(
+        &control,
+        Update::Ready(Action::Inspect {
+            target: None,
+            region: Some(next_region),
+        }),
+    )
+    .await
+    .unwrap();
+    submit(
+        &control,
+        Update::Ready(Action::Label {
+            at: NormPoint { x: 0.5, y: 0.5 },
+            text: "new".into(),
+        }),
+    )
+    .await
+    .unwrap();
+    let second = io.scenes.lock().unwrap().last().unwrap().clone();
+    assert_eq!(second.bounds, base);
+    for (before, after) in first.shapes.iter().zip(&second.shapes) {
+        assert_eq!(before, after);
+    }
+    let next_crop = next_region.to_rect(base).unwrap();
+    let OverlayShape::Label { at, text } = &second.shapes[shapes.len()] else {
+        panic!("expected new label");
+    };
+    assert_eq!(text, "new");
+    assert_eq!(
+        at.to_pixel(second.bounds).unwrap(),
+        NormPoint { x: 0.5, y: 0.5 }.to_pixel(next_crop).unwrap()
+    );
+}
+
+#[tokio::test]
+async fn center_clicks_in_different_crops_do_not_trip_the_repeat_guard() {
+    let io = Arc::new(Harness::default());
+    let control = start_responsive(&io).await;
+    control.command("repeat".into()).await.unwrap();
+    until_inputs(&io, 2).await;
+    let regions = [
+        NormRect {
+            x: 0.0,
+            y: 0.0,
+            width: 0.25,
+            height: 0.25,
+        },
+        NormRect {
+            x: 0.25,
+            y: 0.0,
+            width: 0.25,
+            height: 0.25,
+        },
+        NormRect {
+            x: 0.5,
+            y: 0.0,
+            width: 0.25,
+            height: 0.25,
+        },
+        NormRect {
+            x: 0.75,
+            y: 0.0,
+            width: 0.25,
+            height: 0.25,
+        },
+    ];
+    for (index, region) in regions.into_iter().enumerate() {
+        assert!(matches!(
+            brain_submit(
+                &io,
+                &control,
+                Update::Ready(Action::Inspect {
+                    target: None,
+                    region: Some(region),
+                })
+            )
+            .await,
+            ResultMsg::Executed { .. }
+        ));
+        let result = brain_submit(
+            &io,
+            &control,
+            Update::Ready(Action::Click {
+                target: Target::Point(NormPoint { x: 0.5, y: 0.5 }),
+                button: MouseButton::Left,
+                count: 1,
+            }),
+        )
+        .await;
+        assert!(
+            matches!(result, ResultMsg::Executed { .. } | ResultMsg::Verified(_)),
+            "crop {index}: {result:?}"
+        );
+        assert_eq!(io.applied.lock().unwrap().len(), index + 1);
+    }
 }
 
 #[tokio::test]
@@ -3717,7 +4121,10 @@ async fn terminal_stop_during_an_inflight_job_is_stopped() {
     brain
         .unbounded_send(BrainEvent::Update {
             envelope: envelope(&control.status().await.unwrap()),
-            update: Update::Ready(Action::Inspect { target: None }),
+            update: Update::Ready(Action::Inspect {
+                target: None,
+                region: None,
+            }),
         })
         .unwrap();
     until_logged(&io, "capturing").await;

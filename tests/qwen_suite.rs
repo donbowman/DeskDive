@@ -1041,7 +1041,11 @@ async fn dashscope_text_without_a_screen_responds_immediately() {
     send(&mut ws, json!({"type":"response.function_call_arguments.done","call_id":"check","name":"inspect","arguments":"{}"})).await;
     let BrainEvent::Update {
         envelope,
-        update: Update::Ready(Action::Inspect { target: None }),
+        update:
+            Update::Ready(Action::Inspect {
+                target: None,
+                region: None,
+            }),
     } = client.next().await
     else {
         panic!("expected inspect on the text-only turn")

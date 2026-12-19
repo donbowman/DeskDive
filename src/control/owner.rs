@@ -101,6 +101,7 @@ pub(super) struct Owner {
     job: Option<Job>,
     last: Option<Observation>,
     client_observation: Option<Observation>,
+    client_capture_request: Option<CaptureRequest>,
     capture_request: CaptureRequest,
     token: CancellationToken,
     config: ControlConfig,
@@ -148,6 +149,16 @@ pub(super) struct Owner {
     dry_run_steps: Vec<Step>,
     last_usage: crate::models::brain::Usage,
     active_step: Option<Step>,
+}
+
+pub(super) fn source_bounds(request: &CaptureRequest, observation: &Observation) -> Option<Rect> {
+    if request.region.is_none() {
+        return Some(observation.bounds);
+    }
+    crate::desktop::CoordinateMapper::new(observation.monitors.clone())
+        .ok()?
+        .bounds(request.monitor_id.as_deref())
+        .ok()
 }
 
 impl Owner {
@@ -211,6 +222,7 @@ impl Owner {
             job: None,
             last: None,
             client_observation: None,
+            client_capture_request: None,
             capture_request: config.capture.clone(),
             config,
             desktop,
@@ -402,6 +414,10 @@ impl Owner {
                         }
                         if work.client_frame {
                             self.client_observation = work.last;
+                            self.client_capture_request = self
+                                .client_observation
+                                .as_ref()
+                                .map(|_| work.capture_request.clone());
                             if self.dialogue.is_none() {
                                 self.status.observation_id = self.client_id();
                             }
@@ -410,6 +426,7 @@ impl Owner {
                             self.capture_request = work.capture_request;
                             self.status.observation_id = self.last.as_ref().map(|o| o.observation_id);
                             self.client_observation = None;
+                            self.client_capture_request = None;
                         }
                         match (work.marker, completion) {
                             (Some(marker), Completion::Submitted(reply, None, None, Ok(receipt))) => {
@@ -848,12 +865,18 @@ impl Owner {
             Terminated => PillState::Terminated,
         };
         // The reference rectangle is only used by canvas shapes after a capture.
-        let bounds = self.last.as_ref().map(|o| o.bounds).unwrap_or(Rect {
-            x: 0,
-            y: 0,
-            width: 1,
-            height: 1,
-        });
+        // Crops keep their source monitor/desktop rectangle so annotations stay
+        // anchored to the same desktop pixels across crop changes.
+        let bounds = self
+            .last
+            .as_ref()
+            .map(|o| source_bounds(&self.capture_request, o).unwrap_or(o.bounds))
+            .unwrap_or(Rect {
+                x: 0,
+                y: 0,
+                width: 1,
+                height: 1,
+            });
         Scene {
             revision: self.status.scene_revision,
             bounds,
@@ -931,7 +954,8 @@ impl Owner {
                         preview.clone().into_iter().collect()
                     };
                     let mut scene = self.scene();
-                    scene.bounds = frame.bounds;
+                    scene.bounds =
+                        source_bounds(&work.capture_request, frame).unwrap_or(frame.bounds);
                     let context = self.hud_context();
                     self.active_command = reply.active_tool();
                     self.job = Some(Box::pin(async move {
@@ -1185,12 +1209,13 @@ impl Owner {
         self.require_monitor().err()
     }
 
-    async fn submit(&mut self, envelope: Envelope, update: Update, reply: Destination) {
+    async fn submit(&mut self, envelope: Envelope, mut update: Update, reply: Destination) {
         let from_brain = reply.caller.is_none() && !self.instant_turn && self.dialogue.is_some();
         if let Some(rejected) = self.reject(&envelope, &update, from_brain) {
             self.respond(reply, rejected);
             return;
         }
+        ControlValidation::normalize(&mut update);
         if let Err(error) = ControlValidation::update(&update) {
             let result = match error {
                 ControlError::InvalidRequest(reason) if reply.tool.is_some() => {
@@ -1313,12 +1338,18 @@ impl Owner {
         }
         ControlValidation::normalize(&mut update);
         self.active_command = reply.active_tool();
+        let repeat_bounds = if reply.caller.is_some() {
+            self.client_observation.as_ref().or(self.last.as_ref())
+        } else {
+            self.last.as_ref()
+        }
+        .map(|observation| observation.bounds);
         let admission = admission::SafetyAdmission {
             review_id: self.status.next_seq - 1,
             timeout: self.config.review_timeout,
             repeated: reply.tool.is_some()
                 && gate::acts_on_desktop(&update)
-                && self.repeats.blocks(&update),
+                && self.repeats.blocks(&update, repeat_bounds),
             visual_context: self.last.is_none()
                 || self.dialogue.is_some()
                 || self.client_observation.is_some(),
@@ -1459,13 +1490,20 @@ impl Owner {
         if changes.is_empty() {
             scene.shapes.clear();
         }
-        scene.shapes.extend(changes);
         let mut work = self.work_for(&reply);
         self.active_command = reply.active_tool();
         self.job = Some(Box::pin(async move {
             let result = async {
-                if !scene.shapes.is_empty() {
-                    scene.bounds = work.before().await?.bounds;
+                if !changes.is_empty() {
+                    let frame = work.before().await?;
+                    let base = source_bounds(&work.capture_request, &frame).unwrap_or(frame.bounds);
+                    let changes = canvas::rebase(changes, frame.bounds, base)?;
+                    if scene.bounds != base {
+                        scene.shapes =
+                            canvas::rebase(std::mem::take(&mut scene.shapes), scene.bounds, base)?;
+                        scene.bounds = base;
+                    }
+                    scene.shapes.extend(changes);
                 }
                 work.wait(work.overlay.present_hud(scene.clone(), context))
                     .await?;

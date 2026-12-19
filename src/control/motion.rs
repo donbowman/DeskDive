@@ -31,6 +31,7 @@ pub(super) fn goal(action: Action) -> Result<MotorGoal, ControlError> {
         Action::Scroll { target, delta } => MotorGoal::Scroll { target, delta },
         Action::Inspect {
             target: Some(query),
+            region: None,
         } => MotorGoal::Locate { query },
         _ => {
             return Err(ControlError::InvalidRequest(

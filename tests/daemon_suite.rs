@@ -532,6 +532,7 @@ async fn private_socket_recovers_dead_instance_and_shuts_down() {
     let IpcResponse::Status(status) = client.request(IpcRequest::Status).await.unwrap() else {
         panic!()
     };
+    assert!(status.capture_regions);
     let instance = status.instance.unwrap();
     assert_eq!(&instance, server.instance());
     assert_eq!(instance.pid, std::process::id());

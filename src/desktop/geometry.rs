@@ -1,4 +1,4 @@
-use super::{DesktopError, MonitorInfo, NormPoint, Rect};
+use super::{DesktopError, MonitorInfo, NormPoint, NormRect, Rect};
 
 /// Logical coordinates are local to one monitor. Dividing global offsets by a
 /// monitor's scale would move the origin at every mixed-DPI boundary.
@@ -32,6 +32,92 @@ impl Rect {
             && y >= self.y
             && x.abs_diff(self.x) < self.width
             && y.abs_diff(self.y) < self.height
+    }
+}
+
+impl NormRect {
+    pub fn validate(self) -> Result<(), DesktopError> {
+        let values = [self.x, self.y, self.width, self.height];
+        if values.iter().any(|value| !value.is_finite())
+            || self.x < 0.0
+            || self.y < 0.0
+            || self.x >= 1.0
+            || self.y >= 1.0
+            || self.width <= 0.0
+            || self.height <= 0.0
+            || self.x + self.width > 1.0 + 1e-9
+            || self.y + self.height > 1.0 + 1e-9
+        {
+            return Err(DesktopError::InvalidInput(format!("region {self:?}")));
+        }
+        Ok(())
+    }
+
+    /// Validate a caller/model supplied normalized rectangle, clamping minor
+    /// right/bottom edge overshoot while rejecting pixel-scale extents.
+    pub fn normalized(self) -> Result<Self, DesktopError> {
+        let values = [self.x, self.y, self.width, self.height];
+        if values.iter().any(|value| !value.is_finite())
+            || self.x < 0.0
+            || self.y < 0.0
+            || self.x >= 1.0
+            || self.y >= 1.0
+            || self.width <= 0.0
+            || self.height <= 0.0
+            || self.width > 1.0
+            || self.height > 1.0
+        {
+            return Err(DesktopError::InvalidInput(format!(
+                "region {self:?} must use fractions [0,1]"
+            )));
+        }
+        let normalized = Self {
+            width: self.width.min(1.0 - self.x),
+            height: self.height.min(1.0 - self.y),
+            ..self
+        };
+        normalized.validate()?;
+        Ok(normalized)
+    }
+
+    /// Crop bounds inside a validated source rectangle. Fractions are measured
+    /// from the rectangle's top-left, with the right and bottom edges rounded
+    /// outward so thin regions keep at least one pixel.
+    pub fn to_rect(self, bounds: Rect) -> Result<Rect, DesktopError> {
+        self.validate()?;
+        bounds.validate()?;
+        let edge = |value: f64, outward: bool| {
+            let rounded = value.round();
+            if (value - rounded).abs() <= 1e-9 {
+                rounded
+            } else if outward {
+                value.ceil()
+            } else {
+                value.floor()
+            }
+        };
+        let left = edge(self.x * f64::from(bounds.width), false)
+            .clamp(0.0, f64::from(bounds.width - 1)) as u32;
+        let top = edge(self.y * f64::from(bounds.height), false)
+            .clamp(0.0, f64::from(bounds.height - 1)) as u32;
+        let right = edge((self.x + self.width) * f64::from(bounds.width), true)
+            .clamp(f64::from(left + 1), f64::from(bounds.width)) as u32;
+        let bottom = edge((self.y + self.height) * f64::from(bounds.height), true)
+            .clamp(f64::from(top + 1), f64::from(bounds.height)) as u32;
+        let x = bounds
+            .x
+            .checked_add_unsigned(left)
+            .ok_or_else(|| DesktopError::InvalidInput(format!("region {:?}", self)))?;
+        let y = bounds
+            .y
+            .checked_add_unsigned(top)
+            .ok_or_else(|| DesktopError::InvalidInput(format!("region {:?}", self)))?;
+        Ok(Rect {
+            x,
+            y,
+            width: right - left,
+            height: bottom - top,
+        })
     }
 }
 
@@ -207,6 +293,132 @@ mod tests {
                 .to_pixel(Rect { width: 0, ..b })
                 .is_err()
         );
+    }
+
+    #[test]
+    fn normalized_regions_crop_native_bounds_and_reject_invalid_values() {
+        let bounds = Rect {
+            x: -100,
+            y: 20,
+            width: 400,
+            height: 200,
+        };
+        let region = NormRect {
+            x: 0.25,
+            y: 0.25,
+            width: 0.5,
+            height: 0.5,
+        };
+        assert_eq!(
+            region.to_rect(bounds).unwrap(),
+            Rect {
+                x: 0,
+                y: 70,
+                width: 200,
+                height: 100
+            }
+        );
+        assert_eq!(
+            NormRect {
+                x: 0.0,
+                y: 0.0,
+                width: 1.0,
+                height: 1.0
+            }
+            .to_rect(bounds)
+            .unwrap(),
+            bounds
+        );
+        let minimal = NormRect {
+            x: 0.1,
+            y: 0.0,
+            width: 0.2,
+            height: 0.1,
+        };
+        assert_eq!(
+            minimal
+                .to_rect(Rect {
+                    x: 0,
+                    y: 0,
+                    width: 1920,
+                    height: 1080,
+                })
+                .unwrap(),
+            Rect {
+                x: 192,
+                y: 0,
+                width: 384,
+                height: 108
+            }
+        );
+        let normalized = NormRect {
+            x: 0.77,
+            y: 0.02,
+            width: 0.35,
+            height: 0.06,
+        }
+        .normalized()
+        .unwrap();
+        assert_eq!((normalized.x, normalized.y), (0.77, 0.02));
+        assert!((normalized.width - 0.23).abs() < 1e-12, "{normalized:?}");
+        assert!((normalized.height - 0.06).abs() < 1e-12, "{normalized:?}");
+        for bad in [
+            NormRect {
+                x: 0.0,
+                y: 0.0,
+                width: 1920.0,
+                height: 1080.0,
+            },
+            NormRect {
+                x: 0.5,
+                y: 0.5,
+                width: 400.0,
+                height: 300.0,
+            },
+            NormRect {
+                x: 0.8,
+                y: 0.0,
+                width: 0.5,
+                height: 0.5,
+            },
+            NormRect {
+                x: 0.0,
+                y: 0.0,
+                width: 0.0,
+                height: 0.5,
+            },
+            NormRect {
+                x: 0.0,
+                y: 0.0,
+                width: 0.5,
+                height: f64::NAN,
+            },
+            NormRect {
+                x: -0.1,
+                y: 0.0,
+                width: 0.5,
+                height: 0.5,
+            },
+        ] {
+            assert!(bad.validate().is_err(), "{bad:?}");
+            assert!(bad.to_rect(bounds).is_err(), "{bad:?}");
+        }
+        for bad in [
+            NormRect {
+                x: 0.0,
+                y: 0.0,
+                width: 1920.0,
+                height: 1080.0,
+            },
+            NormRect {
+                x: 0.5,
+                y: 0.5,
+                width: 400.0,
+                height: 300.0,
+            },
+        ] {
+            assert!(bad.normalized().is_err(), "{bad:?}");
+        }
     }
 
     #[test]

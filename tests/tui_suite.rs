@@ -173,6 +173,7 @@ fn connected(app: &mut Console, nonce: uuid::Uuid, revision: u64, locale: Locale
         active_route: Some("Studio / model".into()),
         active_jobs: 0,
         permission_pending: false,
+        capture_regions: true,
         instance: Some(InstanceMetadata {
             pid: 42,
             nonce,

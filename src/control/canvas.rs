@@ -24,3 +24,40 @@ pub(super) fn changes(update: &Update) -> Option<Vec<OverlayShape>> {
 pub(super) fn point(p: NormPoint) -> bool {
     (0.0..=1.0).contains(&p.x) && (0.0..=1.0).contains(&p.y)
 }
+
+/// Preserve physical desktop positions when normalized annotations move from
+/// one observation frame (for example a crop) to the canonical scene bounds.
+pub(super) fn rebase(
+    shapes: Vec<OverlayShape>,
+    from: Rect,
+    to: Rect,
+) -> Result<Vec<OverlayShape>, ControlError> {
+    if from == to {
+        return Ok(shapes);
+    }
+    let point = |point: NormPoint| -> Result<NormPoint, DesktopError> {
+        let (x, y) = point.to_pixel(from)?;
+        NormPoint::from_pixel(to, x, y)
+    };
+    shapes
+        .into_iter()
+        .map(|shape| {
+            Ok(match shape {
+                OverlayShape::Circle { center, radius_px } => OverlayShape::Circle {
+                    center: point(center)?,
+                    radius_px,
+                },
+                OverlayShape::Box { bounds } => OverlayShape::Box { bounds },
+                OverlayShape::Arrow { from, to } => OverlayShape::Arrow {
+                    from: point(from)?,
+                    to: point(to)?,
+                },
+                OverlayShape::Label { at, text } => OverlayShape::Label {
+                    at: point(at)?,
+                    text,
+                },
+            })
+        })
+        .collect::<Result<Vec<_>, DesktopError>>()
+        .map_err(ControlError::from)
+}

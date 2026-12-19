@@ -96,22 +96,22 @@ const REPEAT_CLICK_TOLERANCE: f64 = 0.008 + 1e-9;
 
 #[derive(Default)]
 pub(super) struct RepeatGuard {
-    last: Option<Update>,
+    last: Option<(Update, Option<Rect>)>,
     streak: usize,
 }
 
 impl RepeatGuard {
-    pub(super) fn blocks(&mut self, update: &Update) -> bool {
+    pub(super) fn blocks(&mut self, update: &Update, bounds: Option<Rect>) -> bool {
         if self
             .last
             .as_ref()
-            .is_some_and(|last| identical(last, update))
+            .is_some_and(|(last, last_bounds)| identical(last, update, *last_bounds, bounds))
         {
             self.streak = self.streak.saturating_add(1);
         } else {
             self.streak = 1;
         }
-        self.last = Some(update.clone());
+        self.last = Some((update.clone(), bounds));
         self.streak >= REPEAT_ACTION_LIMIT
     }
 
@@ -120,7 +120,7 @@ impl RepeatGuard {
     }
 }
 
-fn identical(a: &Update, b: &Update) -> bool {
+fn identical(a: &Update, b: &Update, a_bounds: Option<Rect>, b_bounds: Option<Rect>) -> bool {
     match (a, b) {
         (
             Update::Ready(Action::Click {
@@ -133,14 +133,35 @@ fn identical(a: &Update, b: &Update) -> bool {
                 button: b_button,
                 count: b_count,
             }),
-        ) => {
-            a_button == b_button
-                && a_count == b_count
-                && (a.x - b.x).abs() <= REPEAT_CLICK_TOLERANCE
-                && (a.y - b.y).abs() <= REPEAT_CLICK_TOLERANCE
-        }
+        ) => a_button == b_button && a_count == b_count && same_point(*a, *b, a_bounds, b_bounds),
         _ => a == b,
     }
+}
+
+fn same_point(a: NormPoint, b: NormPoint, a_bounds: Option<Rect>, b_bounds: Option<Rect>) -> bool {
+    if let (Some(a_bounds), Some(b_bounds)) = (a_bounds, b_bounds)
+        && a_bounds != b_bounds
+    {
+        let position = |point: NormPoint, bounds: Rect| {
+            (
+                f64::from(bounds.x) + point.x * f64::from(bounds.width.saturating_sub(1)),
+                f64::from(bounds.y) + point.y * f64::from(bounds.height.saturating_sub(1)),
+            )
+        };
+        let (ax, ay) = position(a, a_bounds);
+        let (bx, by) = position(b, b_bounds);
+        let extent = f64::from(
+            a_bounds
+                .width
+                .max(b_bounds.width)
+                .max(a_bounds.height)
+                .max(b_bounds.height)
+                .max(1),
+        );
+        let tolerance = REPEAT_CLICK_TOLERANCE * extent;
+        return (ax - bx).abs() <= tolerance && (ay - by).abs() <= tolerance;
+    }
+    (a.x - b.x).abs() <= REPEAT_CLICK_TOLERANCE && (a.y - b.y).abs() <= REPEAT_CLICK_TOLERANCE
 }
 
 /// Local control verbs are never forwarded as remote prompts. Authority for
@@ -633,14 +654,14 @@ mod tests {
         for step in 0..5 {
             let offset = f64::from(step) * 0.004;
             let update = click(0.25 + offset, 0.5 - offset, MouseButton::Left, 1);
-            assert_eq!(guard.blocks(&update), step >= 3);
+            assert_eq!(guard.blocks(&update, None), step >= 3);
         }
 
         let mut boundary = RepeatGuard::default();
         for step in 0..4 {
             let x = if step < 3 { 0.25 } else { 0.258 };
             assert_eq!(
-                boundary.blocks(&click(x, 0.5, MouseButton::Left, 1)),
+                boundary.blocks(&click(x, 0.5, MouseButton::Left, 1), None),
                 step == 3
             );
         }
@@ -657,10 +678,10 @@ mod tests {
         ] {
             let mut guard = RepeatGuard::default();
             for _ in 0..3 {
-                assert!(!guard.blocks(&original));
+                assert!(!guard.blocks(&original, None));
             }
-            assert!(!guard.blocks(&different));
-            assert!(!guard.blocks(&original));
+            assert!(!guard.blocks(&different, None));
+            assert!(!guard.blocks(&original, None));
         }
     }
 }

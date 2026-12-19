@@ -4,7 +4,9 @@ use futures::{TryFutureExt, future::BoxFuture};
 
 use super::{Host, HostError, HostObservation, IPC_PROTOCOL_VERSION, SubmissionOutcome};
 use crate::{
-    control::{CommandOutcome, ControlStatus, Envelope, GrantOwner, SessionResetOutcome, Update},
+    control::{
+        Action, CommandOutcome, ControlStatus, Envelope, GrantOwner, SessionResetOutcome, Update,
+    },
     daemon::{DaemonIpc, IpcRequest, IpcResponse},
     desktop::{CaptureRequest, Rect},
 };
@@ -33,6 +35,32 @@ impl IpcHost {
                 Ok(None)
             }
             Err(e) => Err(e),
+        }
+    }
+
+    async fn require_capture_regions(&self) -> Result<(), HostError> {
+        match self.request(IpcRequest::Status).await? {
+            IpcResponse::Status(status) => {
+                if status
+                    .instance
+                    .as_ref()
+                    .is_none_or(|i| i.protocol_version != IPC_PROTOCOL_VERSION)
+                {
+                    return Err(HostError::ProtocolMismatch(format!(
+                        "Upgrade daemon to IPC v{IPC_PROTOCOL_VERSION}"
+                    )));
+                }
+                if !status.capture_regions {
+                    return Err(HostError::ProtocolMismatch(
+                        "Normalized capture regions require a newer daemon; restart or upgrade deskdive"
+                            .into(),
+                    ));
+                }
+                Ok(())
+            }
+            _ => Err(HostError::Unavailable(
+                "Unexpected IPC status response".into(),
+            )),
         }
     }
 
@@ -110,6 +138,9 @@ impl Host for IpcHost {
         roi: Option<Rect>,
     ) -> BoxFuture<'_, Result<HostObservation, HostError>> {
         Box::pin(async move {
+            if request.region.is_some() {
+                self.require_capture_regions().await?;
+            }
             let req = match roi {
                 Some(roi) => IpcRequest::ObserveRoi { request, roi },
                 None => IpcRequest::Observe(request),
@@ -144,6 +175,15 @@ impl Host for IpcHost {
         update: Update,
     ) -> BoxFuture<'_, Result<SubmissionOutcome, HostError>> {
         Box::pin(async move {
+            if matches!(
+                update,
+                Update::Ready(Action::Inspect {
+                    region: Some(_),
+                    ..
+                })
+            ) {
+                self.require_capture_regions().await?;
+            }
             match self
                 .request(IpcRequest::Submit {
                     envelope,

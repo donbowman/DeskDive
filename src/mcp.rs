@@ -14,7 +14,7 @@ use crate::{
         self, Action, ControlError, ControlHandle, ControlStatus, Envelope, SessionState, Update,
     },
     daemon::{DaemonIpc, GrantOwner},
-    desktop::{CaptureRequest, DesktopError, Observation, Rect},
+    desktop::{CaptureRequest, DesktopError, NormRect, Observation, Rect},
     host::{
         Assessment, Host, HostError, HostObservation, IpcHost, LocalHost, Rejection, ReviewId,
         SubmissionOutcome,
@@ -246,6 +246,12 @@ fn tools() -> Value {
     let positive = json!({"type":"integer","minimum":1});
     let rect = json!({"type":"object","required":["x","y","width","height"],
         "properties":{"x":{"type":"integer"},"y":{"type":"integer"},"width":positive,"height":positive}});
+    let region = json!({
+        "type":"object","additionalProperties":false,
+        "description":"Crop as fractions [0,1] from top left (0,0) to bottom right (1,1) of the full selected monitor or virtual desktop, never pixels or nested inside a previous crop. Minor right/bottom overshoot is clamped; pixel-scale extents are rejected.",
+        "required":["x","y","width","height"],
+        "properties":{"x":{"type":"number","minimum":0,"maximum":1},"y":{"type":"number","minimum":0,"maximum":1},"width":{"type":"number","exclusiveMinimum":0,"maximum":1},"height":{"type":"number","exclusiveMinimum":0,"maximum":1}}
+    });
     let envelope = json!({
         "type":"object","required":["session_id","generation_id","seq","command_id","scene_revision"],
         "properties":{"session_id":text,"generation_id":number,"seq":number,"command_id":text,
@@ -276,7 +282,7 @@ fn tools() -> Value {
             "move":{"type":"object","required":["target"],"properties":{"target":target}},
             "drag":{"type":"object","required":["from","to"],"properties":{"from":target,"to":target}},
             "scroll":{"type":"object","required":["target","delta"],"properties":{"target":target,"delta":{"type":"integer"}}},
-            "inspect":{"type":"object","properties":{"target":target}},
+            "inspect":{"type":"object","description":"Refresh the full view or locate a target, or provide region as fractions of the full selected monitor or virtual desktop to capture a native-resolution crop. Subsequent point actions use coordinates within that crop until inspect with no region resets the full view.","properties":{"target":target,"region":region}},
             "wait":{"type":"object","required":["secs","nanos"],"properties":{"secs":number,"nanos":number}},
             "circle":circle,
             "box":box_shape,
@@ -289,11 +295,12 @@ fn tools() -> Value {
             "properties":{"intent":{"type":"string","description":"Use open_url, launch_app, focus_window or clipboard_paste for native operations."},"target":text,"expected_effect":text}}}});
     let empty = json!({"type":"object","properties":{},"additionalProperties":false});
     json!([
-        {"name":"desktop_observe","description":"Capture a HUD-free JPEG. Optional roi crops virtual desktop pixels before max_size scaling. Keep using full source bounds for normalized desktop_act points.","inputSchema":{
+        {"name":"desktop_observe","description":"Capture a HUD-free JPEG. Optional roi crops pixels after capture and keeps full source bounds, so desktop_act points remain normalized to the full observation. Optional region crops the capture itself; the returned observation bounds become the crop and desktop_act points are normalized within that cropped frame.","inputSchema":{
             "type":"object","additionalProperties":false,"properties":{
                 "monitor_id":{"type":"string","minLength":1},
                 "max_size":{"type":"array","items":positive,"minItems":2,"maxItems":2},
                 "roi":rect,
+                "region":region,
                 "since_observation_id":{"type":"integer","minimum":0,"description":"Pass the latest observation ID from this connection to omit unchanged images."}
             }}},
         {"name":"desktop_act","description":"Submit one action or update with the observed envelope. Guide blocks desktop input. DryRun returns a plan. StepConfirm and destructive actions require local confirmation.","inputSchema":{
@@ -332,6 +339,7 @@ struct Observe {
     monitor_id: Option<String>,
     max_size: Option<(u32, u32)>,
     roi: Option<Rect>,
+    region: Option<NormRect>,
     since_observation_id: Option<u64>,
 }
 
@@ -346,7 +354,7 @@ fn capture_params(args: Value) -> Result<Observe, Value> {
             "Omit unused capture options instead of passing null",
         ));
     }
-    let request: Observe = params(args)?;
+    let mut request: Observe = params(args)?;
     if request
         .monitor_id
         .as_ref()
@@ -355,8 +363,16 @@ fn capture_params(args: Value) -> Result<Observe, Value> {
         || request
             .roi
             .is_some_and(|roi| roi.width == 0 || roi.height == 0)
+        || (request.roi.is_some() && request.region.is_some())
     {
         return Err(error(-32602, "Invalid capture region or size"));
+    }
+    if let Some(region) = request.region {
+        request.region = Some(
+            region
+                .normalized()
+                .map_err(|_| error(-32602, "Invalid capture region or size"))?,
+        );
     }
     Ok(request)
 }
@@ -478,6 +494,7 @@ async fn call(
                 } else {
                     request.max_size
                 },
+                region: request.region,
             };
             if let Some(local) = endpoint.local {
                 let observation = local
@@ -648,6 +665,7 @@ async fn screenshot(
         "monitor_id": request.monitor_id,
         "max_size": request.max_size,
         "roi":request.roi,
+        "region":request.region,
         "bounds": observation.bounds,
         "monitors": observation.monitors,
         "active_window": observation.active_window,
@@ -743,6 +761,7 @@ async fn screenshot_encoded(
             "monitor_id": request.monitor_id,
             "max_size": request.max_size,
             "roi": request.roi,
+            "region": request.region,
             "bounds": bounds,
             "monitors": observation.monitors,
             "active_window": observation.active_window,

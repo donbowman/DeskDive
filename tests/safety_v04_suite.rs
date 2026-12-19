@@ -441,6 +441,7 @@ async fn review_and_confirmation_ignore_cached_pixels_and_mcp_capture_options() 
     let mcp = CaptureRequest {
         monitor_id: Some("remote".into()),
         max_size: None,
+        region: None,
     };
     control.observe(mcp.clone()).await.unwrap();
     desktop.io.pixel.store(200, Ordering::Relaxed);
@@ -795,7 +796,10 @@ async fn guide_and_step_confirm_cannot_be_downgraded_and_keep_read_only_actions(
         let handle = io.start_with_config(cfg).await;
         for action in [
             Action::Clear,
-            Action::Inspect { target: None },
+            Action::Inspect {
+                target: None,
+                region: None,
+            },
             Action::Wait(Duration::from_millis(1)),
         ] {
             let result = submit(&handle, Update::Ready(action)).await;
@@ -898,6 +902,7 @@ async fn selected_monitor_survives_risk_capture_preview_and_confirmation() {
     let selected = CaptureRequest {
         monitor_id: Some("screen--20".into()),
         max_size: None,
+        region: None,
     };
     let client = CaptureRequest {
         max_size: Some((20, 20)),

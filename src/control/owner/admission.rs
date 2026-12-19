@@ -28,13 +28,14 @@ pub(super) fn uses_frame_coordinates(update: &Update) -> bool {
             | Action::Scroll { target, .. }
             | Action::Inspect {
                 target: Some(target),
+                ..
             } => is_explicit(target),
             Action::Drag { from, to } => is_explicit(from) || is_explicit(to),
             Action::Circle { .. }
             | Action::Box { .. }
             | Action::Arrow { .. }
             | Action::Label { .. } => true,
-            Action::Inspect { target: None }
+            Action::Inspect { target: None, .. }
             | Action::Clear
             | Action::Stop
             | Action::Wait(_)

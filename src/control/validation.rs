@@ -21,7 +21,7 @@ impl ControlValidation {
         require(!timeout.is_zero(), "model_timeout_secs must be positive")
     }
 
-    pub(super) fn normalize(update: &mut Update) {
+    pub fn normalize(update: &mut Update) {
         match update {
             Update::Ready(Action::Key { chord }) => {
                 for key in chord {
@@ -34,6 +34,14 @@ impl ControlValidation {
                 *update = Update::Ready(Action::Key {
                     chord: vec!["Backspace".into()],
                 });
+            }
+            Update::Ready(Action::Inspect {
+                region: Some(region),
+                ..
+            }) => {
+                if let Ok(normalized) = region.normalized() {
+                    *region = normalized;
+                }
             }
             _ => {}
         }
@@ -90,10 +98,25 @@ impl ControlValidation {
 
     pub fn action(action: &Action) -> Result<(), ControlError> {
         match action {
-            Action::Move { target }
-            | Action::Inspect {
+            Action::Move { target } => check_target("target", target),
+            Action::Inspect {
+                target: Some(_),
+                region: Some(_),
+            } => Err(ControlError::InvalidRequest(
+                "inspect accepts target or region, not both".into(),
+            )),
+            Action::Inspect {
                 target: Some(target),
+                region: None,
             } => check_target("target", target),
+            Action::Inspect {
+                target: None,
+                region: Some(region),
+            } => region.normalized().map(|_| ()).map_err(|_| {
+                ControlError::InvalidRequest(
+                    "region must have positive width/height inside [0,1] screen fractions".into(),
+                )
+            }),
             Action::Click { target, count, .. } => {
                 check_target("target", target)?;
                 require(*count > 0, "Click count must be in [1,255]")
@@ -125,7 +148,12 @@ impl ControlValidation {
                 tokio::time::Instant::now().checked_add(*delay).is_some(),
                 "Invalid wait",
             ),
-            Action::Inspect { target: None } | Action::Stop | Action::Clear => Ok(()),
+            Action::Inspect {
+                target: None,
+                region: None,
+            }
+            | Action::Stop
+            | Action::Clear => Ok(()),
         }
     }
 

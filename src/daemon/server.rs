@@ -307,6 +307,7 @@ impl DaemonServer {
             active_route: self.0.active_route.clone(),
             active_jobs: usize::from(job.is_some()),
             permission_pending: job.as_ref().is_some_and(|j| j.pending.is_some()),
+            capture_regions: true,
             instance: Some(self.instance().clone()),
         })
     }

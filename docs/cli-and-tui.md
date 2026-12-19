@@ -79,3 +79,13 @@ If any are found, DeskDive lists them dynamically under setup step 2 (machines w
 | `session_stop` | Halt automation, release held inputs, and flush pending audio immediately. |
 
 Pass `--headless` to keep desktop tools available without rendering the floating HUD pill.
+
+### Normalized capture regions
+
+`desktop_observe` and the model `inspect` tool accept an optional normalized `region`:
+
+```json
+{"x":0.75,"y":0,"width":0.25,"height":0.1}
+```
+
+Coordinates are fractions `[0,1]` of the full selected monitor or virtual desktop, never pixels and never nested inside a previous crop. On mixed-DPI desktops this captures the requested area at native pixels before `max_size` scaling. Regions that overshoot the right or bottom edge are clamped; pixel-scale extents, negative origins, zero dimensions and malformed values are rejected. `region` cannot be combined with pixel `roi`; `roi` keeps full-source normalized action bounds while a `region` observation makes normalized `desktop_act` points relative to the crop. Subsequent model point actions use the crop until `inspect` without a region resets the full view.

@@ -68,6 +68,7 @@ pub struct Harness {
     pub microphones: Mutex<Vec<UnboundedSender<Pcm>>>,
     pub speech_tokens: Mutex<Vec<CancellationToken>>,
     pub captures: AtomicU64,
+    pub requests: Mutex<Vec<CaptureRequest>>,
     pub pixel: AtomicU8,
     pub window: AtomicU64,
     pub fail_capture: AtomicBool,
@@ -175,6 +176,7 @@ impl DesktopBackend for Harness {
     fn observe(&self, request: CaptureRequest) -> BoxFuture<'_, Result<Observation, DesktopError>> {
         Box::pin(async move {
             self.log("observe");
+            self.requests.lock().unwrap().push(request.clone());
             if self.fail_capture.load(Ordering::Relaxed)
                 || request.monitor_id.as_deref() == Some("missing")
             {
@@ -186,18 +188,37 @@ impl DesktopBackend for Harness {
             }
             let mut frame = RgbaImage::new(64, 48);
             frame.get_pixel_mut(31, 23).0[1] = self.pixel.load(Ordering::Relaxed);
-            let bounds = Rect {
+            let base = Rect {
                 x: -20,
                 y: 10,
                 width: 640,
                 height: 480,
+            };
+            let bounds = match request.region {
+                Some(region) => region
+                    .to_rect(base)
+                    .map_err(|_| DesktopError::InvalidInput("invalid capture region".into()))?,
+                None => base,
             };
             Ok(Observation {
                 observation_id: self.captures.fetch_add(1, Ordering::Relaxed) + 1,
                 captured_at: Instant::now(),
                 bounds,
                 frame: Arc::new(frame),
-                monitors: vec![],
+                monitors: if request.region.is_some() {
+                    vec![MonitorInfo {
+                        id: request
+                            .monitor_id
+                            .clone()
+                            .unwrap_or_else(|| "harness".into()),
+                        bounds: base,
+                        scale_factor: 1.0,
+                        primary: true,
+                        work_area: None,
+                    }]
+                } else {
+                    vec![]
+                },
                 active_window: Some(WindowInfo {
                     editable: Some(true),
                     id: self.window.load(Ordering::Relaxed).to_string(),

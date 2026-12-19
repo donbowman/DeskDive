@@ -7,15 +7,18 @@ use deskdive::{
         Action, ActionBlock, ActionBlockStep, BlockOutcome, ClaimError, DesktopClaim,
         ExecutionMode, GrantOwner, SessionResetOutcome, SessionState, Update,
     },
-    daemon::{DaemonIpc, DaemonServer, IpcRequest, IpcResponse, LocalIpcClient, spawn_ipc_server},
-    desktop::Rect,
+    daemon::{
+        DaemonIpc, DaemonServer, DaemonStatus, InstanceMetadata, IpcRequest, IpcResponse,
+        LocalIpcClient, spawn_ipc_server,
+    },
+    desktop::{CaptureRequest, NormRect, Rect},
     host::{Assessment, Host, HostError, IpcHost, LocalHost, Rejection, SubmissionOutcome},
     models::Verdict,
     overlay::FakeOverlay,
     telemetry::JsonlLedger,
 };
 use std::{
-    sync::{Arc, atomic::Ordering},
+    sync::{Arc, Mutex, atomic::Ordering},
     time::Duration,
 };
 use support::{Harness, envelope};
@@ -547,4 +550,89 @@ async fn a_generic_acknowledgement_cannot_be_reported_as_execution() {
     let result = host.submit(None, header, type_once()).await;
     assert!(matches!(result, Err(HostError::ProtocolMismatch(_))));
     f.close().await;
+}
+
+#[tokio::test]
+async fn legacy_daemons_reject_region_requests_instead_of_widening_captures() {
+    struct LegacyV2 {
+        seen: Mutex<Vec<IpcRequest>>,
+    }
+    impl DaemonIpc for LegacyV2 {
+        fn request(
+            &self,
+            request: IpcRequest,
+        ) -> futures::future::BoxFuture<'_, std::io::Result<IpcResponse>> {
+            Box::pin(async move {
+                self.seen.lock().unwrap().push(request.clone());
+                match request {
+                    IpcRequest::Status => Ok(IpcResponse::Status(DaemonStatus {
+                        session: deskdive::control::ControlStatus {
+                            state: SessionState::Ready,
+                            session_id: "legacy".into(),
+                            generation_id: 1,
+                            scene_revision: 0,
+                            observation_id: None,
+                            next_seq: 1,
+                            review_id: None,
+                            execution_epoch: Default::default(),
+                            grant_owner: None,
+                        },
+                        grant_owner: None,
+                        settings: Default::default(),
+                        active_route: None,
+                        active_jobs: 0,
+                        permission_pending: false,
+                        capture_regions: false,
+                        instance: Some(InstanceMetadata {
+                            pid: 1,
+                            nonce: uuid::Uuid::nil(),
+                            protocol_version: deskdive::host::IPC_PROTOCOL_VERSION,
+                        }),
+                    })),
+                    _ => Err(std::io::Error::other("unexpected mutation")),
+                }
+            })
+        }
+    }
+    let ipc = Arc::new(LegacyV2 {
+        seen: Mutex::new(Vec::new()),
+    });
+    let host = IpcHost::new(ipc.clone());
+    let region = NormRect {
+        x: 0.25,
+        y: 0.25,
+        width: 0.5,
+        height: 0.5,
+    };
+    let result = host
+        .observe(
+            CaptureRequest {
+                region: Some(region),
+                ..Default::default()
+            },
+            None,
+        )
+        .await;
+    assert!(matches!(
+        result,
+        Err(HostError::ProtocolMismatch(message)) if message.contains("Normalized capture regions")
+    ));
+    let status = host.status().await.unwrap();
+    let result = host
+        .submit(
+            None,
+            envelope(&status),
+            Update::Ready(Action::Inspect {
+                target: None,
+                region: Some(region),
+            }),
+        )
+        .await;
+    assert!(matches!(result, Err(HostError::ProtocolMismatch(_))));
+    let seen = ipc.seen.lock().unwrap();
+    assert!(
+        seen.iter()
+            .all(|request| matches!(request, IpcRequest::Status)),
+        "{seen:?}"
+    );
 }

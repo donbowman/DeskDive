@@ -711,6 +711,16 @@ async fn invalid_capture_constraints_never_default_to_an_unscoped_screenshot() {
             ),
             call(5, "desktop_observe", json!({"roi":null})),
             call(6, "desktop_observe", json!({"since_observation_id":-1})),
+            call(
+                7,
+                "desktop_observe",
+                json!({"region":{"x":0.9,"y":0,"width":2.0,"height":0.1}}),
+            ),
+            call(
+                8,
+                "desktop_observe",
+                json!({"roi":{"x":0,"y":0,"width":1,"height":1},"region":{"x":0,"y":0,"width":0.5,"height":0.5}}),
+            ),
         ],
     )
     .await;
@@ -1061,4 +1071,189 @@ async fn pointer_actions_map_a_point_in_the_observed_monitor_frame() {
     let after_click = pointer().await;
     assert_eq!(after_click, (100, 50), "click maps on monitor A");
     assert_eq!(after_move, after_click, "move and click map the same point");
+}
+
+#[tokio::test]
+async fn desktop_act_rejects_an_invalid_inspect_region_before_capturing() {
+    let io = Arc::new(Harness::default());
+    let control = io.start().await;
+    let replies = exchange(
+        &control,
+        &[call(
+            1,
+            "desktop_act",
+            json!({"action":{"inspect":{"region":{"x":0,"y":0,"width":1920,"height":1080}}}}),
+        )],
+    )
+    .await;
+    assert_eq!(replies[0]["error"]["code"], -32602);
+    {
+        let trace = io.trace.lock().unwrap();
+        assert!(
+            !trace.contains(&"hide") && !trace.contains(&"observe"),
+            "{trace:?}"
+        );
+    }
+    assert_eq!(control.status().await.unwrap().state, SessionState::Ready);
+}
+
+#[tokio::test]
+async fn desktop_observe_region_is_forwarded_to_the_desktop_backend() {
+    let io = Arc::new(Harness::default());
+    let control = io.start().await;
+    let replies = exchange(
+        &control,
+        &[call(
+            1,
+            "desktop_observe",
+            json!({"monitor_id":"right","region":{"x":0.25,"y":0.5,"width":0.5,"height":0.25}}),
+        )],
+    )
+    .await;
+    let meta: Value =
+        serde_json::from_str(replies[0]["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(meta["envelope"]["observation_id"], 1);
+    assert_eq!(meta["bounds"]["x"], 140);
+    assert_eq!(meta["bounds"]["y"], 250);
+    assert_eq!(meta["bounds"]["width"], 320);
+    assert_eq!(meta["bounds"]["height"], 120);
+    let requests = io.requests.lock().unwrap();
+    let request = requests.last().unwrap();
+    assert_eq!(request.monitor_id.as_deref(), Some("right"));
+    assert_eq!(
+        request.region,
+        Some(deskdive::desktop::NormRect {
+            x: 0.25,
+            y: 0.5,
+            width: 0.5,
+            height: 0.25,
+        })
+    );
+}
+
+#[tokio::test]
+async fn desktop_act_inspect_region_clamps_minor_overshoot() {
+    let io = Arc::new(Harness::default());
+    let control = io.start().await;
+    let replies = exchange(
+        &control,
+        &[call(
+            1,
+            "desktop_act",
+            json!({"action":{"inspect":{"region":{"x":0.9,"y":0.0,"width":0.2,"height":0.2}}}}),
+        )],
+    )
+    .await;
+    assert_eq!(
+        replies[0]["result"]["structuredContent"]["status"],
+        "executed"
+    );
+    let request = io.requests.lock().unwrap().last().unwrap().clone();
+    let region = request.region.unwrap();
+    assert_eq!((region.x, region.y, region.height), (0.9, 0.0, 0.2));
+    assert!((region.width - 0.1).abs() < 1e-12, "{region:?}");
+}
+
+#[tokio::test]
+async fn desktop_observe_region_cache_keeps_bounds_and_clamps_minor_overshoot() {
+    let io = Arc::new(Harness::default());
+    let control = io.start().await;
+    let region = json!({"x":0.25,"y":0.5,"width":0.5,"height":0.25});
+    let replies = exchange(
+        &control,
+        &[
+            call(1, "desktop_observe", json!({"region":region})),
+            call(2, "desktop_observe", json!({"region":region,"since_observation_id":1})),
+            call(
+                3,
+                "desktop_observe",
+                json!({"region":{"x":0.25,"y":0.0,"width":0.5,"height":0.25},"since_observation_id":2}),
+            ),
+            call(
+                4,
+                "desktop_observe",
+                json!({"region":{"x":0.9,"y":0.0,"width":0.2,"height":0.2}}),
+            ),
+        ],
+    )
+    .await;
+    let first: Value =
+        serde_json::from_str(replies[0]["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(first["bounds"]["x"], 140);
+    assert_eq!(first["bounds"]["y"], 250);
+    assert_eq!(
+        replies[1]["result"]["structuredContent"]["status"],
+        "unchanged"
+    );
+    assert_eq!(replies[2]["result"]["content"][1]["mimeType"], "image/jpeg");
+    let clamped: Value =
+        serde_json::from_str(replies[3]["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(clamped["bounds"]["x"], 556);
+    assert_eq!(clamped["bounds"]["width"], 64);
+    assert!((clamped["region"]["width"].as_f64().unwrap() - 0.1).abs() < 1e-12);
+}
+
+#[tokio::test]
+async fn desktop_observe_region_click_dispatches_inside_the_cropped_frame() {
+    use deskdive::desktop::DesktopBackend;
+    let display = |id: &str, x, width| MonitorInfo {
+        id: id.into(),
+        bounds: Rect {
+            x,
+            y: 0,
+            width,
+            height: 100,
+        },
+        scale_factor: 1.0,
+        primary: x == 0,
+        work_area: None,
+    };
+    let desktop = Arc::new(
+        FakeDesktop::with_monitors(vec![display("A", 0, 200), display("B", 200, 300)]).unwrap(),
+    );
+    let io = Arc::new(Recorder::default());
+    let control = io.start_with(desktop.clone(), io.io.clone()).await;
+    let replies = exchange(
+        &control,
+        &[
+            call(
+                1,
+                "desktop_observe",
+                json!({"monitor_id":"A","region":{"x":0.25,"y":0.25,"width":0.5,"height":0.5}}),
+            ),
+            call(
+                2,
+                "desktop_act",
+                json!({"action":{"click":{"target":{"point":{"x":0.5,"y":0.5}},"button":"left","count":1}}}),
+            ),
+        ],
+    )
+    .await;
+    let meta: Value =
+        serde_json::from_str(replies[0]["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    let bounds: Rect = serde_json::from_value(meta["bounds"].clone()).unwrap();
+    assert_eq!(
+        bounds,
+        Rect {
+            x: 50,
+            y: 25,
+            width: 100,
+            height: 50
+        }
+    );
+    let status = replies[1]["result"]["structuredContent"]["status"]
+        .as_str()
+        .unwrap();
+    assert!(status == "executed" || status == "verified", "{replies:?}");
+    let whole = desktop.observe(Default::default()).await.unwrap();
+    let actual = whole
+        .pointer
+        .expect("pointer on the desktop")
+        .point
+        .to_pixel(whole.bounds)
+        .unwrap();
+    let expected = deskdive::desktop::NormPoint { x: 0.5, y: 0.5 }
+        .to_pixel(bounds)
+        .unwrap();
+    assert_eq!(actual, expected, "MCP click maps inside the region crop");
 }
