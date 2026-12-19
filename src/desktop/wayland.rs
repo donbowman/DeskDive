@@ -1789,6 +1789,14 @@ impl Driver for WaylandDesktop {
                 .as_ref()
                 .is_some_and(|input| input.lock().unwrap().keyboard_ready()),
             physical_input_monitoring: self.beacon_socket.is_some(),
+            // The beacon reports physical takeover and double-Escape, which is
+            // what the control owner needs before it lets an action run.
+            intervention: self.beacon_socket.is_some().then_some(
+                crate::desktop::InterventionCapability {
+                    source: crate::desktop::InterventionSource::InputBeacon,
+                    relinquishment_bound: Duration::from_millis(100),
+                },
+            ),
             ..Capabilities::default()
         }
     }

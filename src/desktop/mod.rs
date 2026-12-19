@@ -366,6 +366,8 @@ pub enum InterventionSource {
     XInput2,
     Win32LowLevelHook,
     QuartzEventTap,
+    /// Physical activity reported by `deskdive-input-beacon` on native Wayland.
+    InputBeacon,
     Fake,
 }
 
