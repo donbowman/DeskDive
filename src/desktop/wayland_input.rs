@@ -151,6 +151,54 @@ impl XkbKeymap {
         self.apply_modifiers();
     }
 
+    /// Find a keysym in this keymap that produces `ch`. Several common letters
+    /// (Turkish ı ğ ş İ Ğ Ş, many Latin-2 letters) use legacy keysyms such as
+    /// `idotless` (0x2b9) rather than the Unicode keysym `0x0100_0000 | ch`,
+    /// so a direct lookup misses keys that exist on the active layout.
+    fn keysym_for_char(&self, ch: char) -> Option<u32> {
+        let wanted = ch as u32;
+        // SAFETY: keymap is valid for the lifetime of Self.
+        let min = unsafe { (self.handle.xkb_keymap_min_keycode)(self.keymap) };
+        // SAFETY: keymap is valid.
+        let max = unsafe { (self.handle.xkb_keymap_max_keycode)(self.keymap) };
+        for keycode in min..=max {
+            // SAFETY: keymap is valid.
+            let layouts =
+                unsafe { (self.handle.xkb_keymap_num_layouts_for_key)(self.keymap, keycode) };
+            for layout in 0..layouts {
+                // SAFETY: keymap is valid.
+                let levels = unsafe {
+                    (self.handle.xkb_keymap_num_levels_for_key)(self.keymap, keycode, layout)
+                };
+                for level in 0..levels {
+                    let mut syms: *const xkbcommon_dl::xkb_keysym_t = std::ptr::null();
+                    // SAFETY: keymap is valid and syms is a valid out pointer.
+                    let count = unsafe {
+                        (self.handle.xkb_keymap_key_get_syms_by_level)(
+                            self.keymap,
+                            keycode,
+                            layout,
+                            level,
+                            &mut syms,
+                        )
+                    };
+                    if count <= 0 || syms.is_null() {
+                        continue;
+                    }
+                    // SAFETY: libxkbcommon returned count keysyms at syms.
+                    let list = unsafe { std::slice::from_raw_parts(syms, count as usize) };
+                    for &sym in list {
+                        // SAFETY: pure conversion function from libxkbcommon.
+                        if unsafe { (self.handle.xkb_keysym_to_utf32)(sym) } == wanted {
+                            return Some(sym);
+                        }
+                    }
+                }
+            }
+        }
+        None
+    }
+
     fn find_raw_keycode(&self, wanted: &[u32]) -> Option<u32> {
         // SAFETY: keymap is valid for the lifetime of Self.
         let min = unsafe { (self.handle.xkb_keymap_min_keycode)(self.keymap) };
@@ -769,7 +817,14 @@ impl KWinInput {
         let mut cache: HashMap<u32, KeyStroke> = HashMap::new();
         let mut chars = Vec::new();
         for ch in text.chars() {
-            let keysym = super::x11::keyboard::char_symbol(ch);
+            let mut keysym = super::x11::keyboard::char_symbol(ch);
+            if !ch.is_ascii()
+                && !cache.contains_key(&keysym)
+                && xkb.resolve(keysym).is_none()
+                && let Some(legacy) = xkb.keysym_for_char(ch)
+            {
+                keysym = legacy;
+            }
             if let Some(stroke) = cache.get(&keysym).cloned().or_else(|| {
                 let found = xkb.resolve(keysym);
                 if let Some(stroke) = &found {
@@ -1600,6 +1655,20 @@ mod tests {
         let keys = compositor.key_requests();
         assert_eq!(keys.len(), 4, "only the in-flight H may be sent: {keys:?}");
         assert_eq!(keys, vec![(42, 1), (35, 1), (35, 0), (42, 0)]);
+    }
+
+    #[test]
+    fn turkish_letters_use_legacy_keysyms_on_the_turkish_layout() {
+        let mut compositor = MockCompositor::new(MockOptions {
+            keymap: Some(test_keymap("tr")),
+            ..Default::default()
+        });
+        let mut input = compositor.bind_ok();
+        let plan = input.plan_text("ığşİĞŞ").unwrap();
+        // Each letter is one key press on the Turkish layout, never the
+        // six-step Ctrl+Shift+U hex fallback.
+        assert_eq!(plan.chars.len(), 6);
+        assert!(plan.chars.iter().all(|steps| steps.len() == 1), "{plan:?}");
     }
 
     #[test]
